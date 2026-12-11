@@ -29,6 +29,14 @@
         <module>product</module>
     </modules>
 
+    <repositories>
+        <repository>
+            <id>eclipse-orbit-4.42</id>
+            <url>https://download.eclipse.org/tools/orbit/simrel/orbit-aggregation/release/4.42.0</url>
+            <layout>p2</layout>
+        </repository>
+    </repositories>
+
     <build>
         <sourceDirectory>${project.basedir}/src</sourceDirectory>
         <testSourceDirectory>${project.basedir}/tests</testSourceDirectory>

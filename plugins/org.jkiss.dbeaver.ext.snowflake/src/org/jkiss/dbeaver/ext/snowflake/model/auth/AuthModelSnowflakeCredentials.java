@@ -1,6 +1,6 @@
 /*
  * DBeaver - Universal Database Manager
- * Copyright (C) 2010-2025 DBeaver Corp and others
+ * Copyright (C) 2010-2026 DBeaver Corp and others
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -26,6 +26,8 @@ import org.jkiss.dbeaver.model.meta.Property;
 public class AuthModelSnowflakeCredentials extends AuthModelDatabaseNativeCredentials {
 
     private String role;
+    private String oauthClientSecret;
+    private String oauthPassword;
 
 
     @Property
@@ -35,5 +37,23 @@ public class AuthModelSnowflakeCredentials extends AuthModelDatabaseNativeCreden
 
     public void setRole(String role) {
         this.role = role;
+    }
+
+    @Property(order = 3, password = true, keyName = SnowflakeOAuthSettings.PROP_CLIENT_SECRET)
+    public String getOauthClientSecret() {
+        return oauthClientSecret;
+    }
+
+    public void setOauthClientSecret(String oauthClientSecret) {
+        this.oauthClientSecret = oauthClientSecret;
+    }
+
+    @Property(order = 4, password = true, keyName = SnowflakeOAuthSettings.PROP_PASSWORD)
+    public String getOauthPassword() {
+        return oauthPassword;
+    }
+
+    public void setOauthPassword(String oauthPassword) {
+        this.oauthPassword = oauthPassword;
     }
 }

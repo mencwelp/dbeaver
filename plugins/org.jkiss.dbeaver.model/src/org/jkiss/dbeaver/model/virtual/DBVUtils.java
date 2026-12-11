@@ -95,6 +95,15 @@ public abstract class DBVUtils {
         return dataSource == null ? null : dataSource.getContainer().getVirtualModel().findEntity(source, create);
     }
 
+    public static void cacheVirtualKeyAttributes(@NotNull DBRProgressMonitor monitor, @NotNull DBSEntity entity)
+        throws DBException {
+        DBVEntity virtualEntity = getVirtualEntity(entity, false);
+        if (virtualEntity != null && virtualEntity.getConstraints().stream().anyMatch(DBVEntity::isComplete)) {
+            // Saved keys need real columns even when subsequent metadata discovery is cache-only.
+            entity.getAttributes(monitor);
+        }
+    }
+
     @Nullable
     public static DBVEntity getVirtualEntity(@NotNull DBSDataContainer dataContainer, boolean create) {
         if (dataContainer instanceof IAdaptable adaptable) {

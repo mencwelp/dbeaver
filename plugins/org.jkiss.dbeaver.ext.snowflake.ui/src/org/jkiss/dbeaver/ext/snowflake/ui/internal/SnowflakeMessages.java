@@ -38,6 +38,16 @@ public class SnowflakeMessages extends NLS {
 
 	public static String authenticator_snowflake_label;
 	public static String authenticator_external_browser_label;
+	public static String authenticator_oauth_label;
+	public static String oauth_token_endpoint;
+	public static String oauth_client_id;
+	public static String oauth_client_secret;
+	public static String oauth_grant_type;
+	public static String oauth_grant_password;
+	public static String oauth_grant_client_credentials;
+	public static String oauth_username;
+	public static String oauth_password;
+	public static String oauth_scope;
 
 	static {
 		// initialize resource bundle

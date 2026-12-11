@@ -103,7 +103,8 @@ public class SnowflakeDataSource extends GenericDataSource {
 
     protected boolean hasPasswordAuthenticator(@NotNull DBPConnectionConfiguration connectionInfo) {
         return isPasswordAuthenticator(connectionInfo.getAuthProperty(SnowflakeConstants.PROP_AUTHENTICATOR))
-            && isPasswordAuthenticator(connectionInfo.getProviderProperty(SnowflakeConstants.PROP_AUTHENTICATOR_LEGACY));
+            && isPasswordAuthenticator(connectionInfo.getProviderProperty(SnowflakeConstants.PROP_AUTHENTICATOR_LEGACY))
+            && isPasswordAuthenticator(connectionInfo.getProviderProperty(SnowflakeConstants.PROP_AUTHENTICATOR));
     }
 
     @Override

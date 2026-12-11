@@ -120,6 +120,8 @@ The commercial products share the same model layer as DBeaver CE + browser-based
 
 ## Branches and Git Workflow
 
+- Before updating or switching branches in this checkout, read `docs\LOCAL_CUSTOMIZATIONS.md` and inspect the current Git status, including untracked files and existing stashes. The document is a snapshot, not a backup.
+- Preserve all local changes, untracked files and existing stashes; do not reset, clean, force-switch, drop or pop a stash without explicit approval. Ask before committing or choosing a branch.
 - `devel` — the main development branch; all PRs must target this branch.
 - Release branches — `release_VERSION`, exist for each release; never commit to them directly.
 - Pull requests that only fix typos, formatting, or trivial refactoring are generally not accepted per the contributor guide.

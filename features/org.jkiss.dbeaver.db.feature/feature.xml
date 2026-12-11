@@ -25,6 +25,11 @@
    <plugin id="org.jkiss.dbeaver.ext.dameng" version="0.0.0"  />
    <plugin id="org.jkiss.dbeaver.ext.mimer" version="0.0.0" />
    <plugin id="org.jkiss.dbeaver.ext.duckdb" version="0.0.0" />
+   <plugin id="org.commonmark" version="0.0.0" />
+   <plugin id="org.commonmark.ext-gfm-tables" version="0.0.0" />
+   <plugin id="org.apache.pdfbox" version="0.0.0" />
+   <plugin id="org.apache.pdfbox.io" version="0.0.0" />
+   <plugin id="org.apache.pdfbox.fontbox" version="0.0.0" />
    <plugin id="org.jkiss.dbeaver.ext.exasol" version="0.0.0" />
    <plugin id="org.jkiss.dbeaver.ext.firebird" version="0.0.0" />
    <plugin id="org.jkiss.dbeaver.ext.gbase8s" version="0.0.0" />

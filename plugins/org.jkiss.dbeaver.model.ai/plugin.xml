@@ -27,6 +27,16 @@
             promoted="true"
             supportsFunctions="false"
             fallbacks="copilot-pro"/>
+        <completionEngine id="gemini"
+            label="Google Gemini"
+            class="org.jkiss.dbeaver.model.ai.engine.gemini.GeminiCompletionEngine"
+            properties="org.jkiss.dbeaver.model.ai.engine.gemini.GeminiProperties"
+            supportsFunctions="false"/>
+        <completionEngine id="groq"
+            label="Groq"
+            class="org.jkiss.dbeaver.model.ai.engine.groq.GroqCompletionEngine"
+            properties="org.jkiss.dbeaver.model.ai.engine.groq.GroqProperties"
+            supportsFunctions="false"/>
         <completionEngine
             id="ollama"
             label="Ollama"

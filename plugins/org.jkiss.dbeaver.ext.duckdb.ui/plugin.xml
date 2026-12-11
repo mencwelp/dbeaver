@@ -3,6 +3,47 @@
 
 <plugin>
 
+    <extension point="org.jkiss.dbeaver.navigator">
+        <extender id="s3-browser" root="true"
+                  nodeDisplayName="%s3.root.name" nodeDescription="%s3.root.description"
+                  nodeType="org.jkiss.dbeaver.ext.duckdb.ui.s3.S3Node"
+                  class="org.jkiss.dbeaver.ext.duckdb.ui.s3.S3NavigatorExtender"/>
+    </extension>
+
+    <extension point="org.eclipse.ui.menus">
+        <menuContribution locationURI="menu:window?after=additions">
+            <command commandId="org.jkiss.dbeaver.ext.duckdb.ui.s3.open"/>
+        </menuContribution>
+        <menuContribution locationURI="popup:org.eclipse.ui.popup.any?after=additions">
+            <dynamic id="org.jkiss.dbeaver.ext.duckdb.ui.s3.menu"
+                     class="org.jkiss.dbeaver.ext.duckdb.ui.s3.S3BrowserMenu"/>
+        </menuContribution>
+    </extension>
+
+    <extension point="org.eclipse.ui.commands">
+        <command id="org.jkiss.dbeaver.ext.duckdb.ui.s3.open" name="%s3.root.name"/>
+    </extension>
+
+    <extension point="org.eclipse.ui.handlers">
+        <handler commandId="org.jkiss.dbeaver.ext.duckdb.ui.s3.open"
+                 class="org.jkiss.dbeaver.ext.duckdb.ui.s3.S3OpenBrowserHandler"/>
+    </extension>
+
+    <extension point="org.eclipse.ui.editors">
+        <editor id="org.jkiss.dbeaver.ext.duckdb.ui.s3.document"
+                name="%s3.preview.name"
+                class="org.jkiss.dbeaver.ext.duckdb.ui.s3.S3DocumentEditor"/>
+        <editor id="org.jkiss.dbeaver.ext.duckdb.ui.s3.markdown"
+                name="%s3.preview.name"
+                class="org.jkiss.dbeaver.ext.duckdb.ui.s3.S3MarkdownEditor"/>
+        <editor id="org.jkiss.dbeaver.ext.duckdb.ui.s3.text"
+                name="%s3.preview.name"
+                class="org.jkiss.dbeaver.ext.duckdb.ui.s3.S3TextEditor"/>
+        <editor id="org.jkiss.dbeaver.ext.duckdb.ui.s3.preview"
+                name="%s3.preview.name"
+                class="org.jkiss.dbeaver.ext.duckdb.ui.s3.S3PreviewEditor"/>
+    </extension>
+
     <extension point="org.jkiss.dbeaver.dataSourceConfigurator">
         <configurator dataSource="duckdb" class="org.jkiss.dbeaver.ext.duckdb.ui.DuckDBConnectionPage"/>
     </extension>

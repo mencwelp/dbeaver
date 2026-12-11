@@ -1,6 +1,6 @@
 /*
  * DBeaver - Universal Database Manager
- * Copyright (C) 2010-2025 DBeaver Corp and others
+ * Copyright (C) 2010-2026 DBeaver Corp and others
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -30,6 +30,8 @@ import org.jkiss.dbeaver.model.runtime.DBRProgressMonitor;
 import org.jkiss.dbeaver.model.runtime.LocalCacheProgressMonitor;
 import org.jkiss.dbeaver.model.runtime.load.ILoadService;
 import org.jkiss.dbeaver.model.struct.DBSDataContainer;
+import org.jkiss.dbeaver.model.struct.DBSEntity;
+import org.jkiss.dbeaver.model.virtual.DBVUtils;
 import org.jkiss.dbeaver.ui.UIUtils;
 import org.jkiss.dbeaver.ui.controls.ProgressLoaderVisualizer;
 import org.jkiss.dbeaver.ui.controls.resultset.internal.ResultSetMessages;
@@ -114,31 +116,36 @@ abstract class ResultSetJobDataRead extends ResultSetJobAbstract implements ILoa
         final DBDDataFilter dataFilter = executionSource.getUseDataFilter();
 
         monitor.beginTask("Read data", 1);
-        if (!getDataSourceContainer().isExtraMetadataReadEnabled()) {
-            monitor = new LocalCacheProgressMonitor(monitor);
-        }
-
-        try (DBCSession session = getExecutionContext().openSession(
-            monitor,
-            dataFilter != null && dataFilter.hasFilters() ? DBCExecutionPurpose.USER_FILTERED : DBCExecutionPurpose.USER,
-            NLS.bind(ResultSetMessages.controls_rs_pump_job_context_name, dataContainer.toString())))
-        {
-            monitor.subTask("Read data from container");
-            DBExecUtils.tryExecuteRecover(monitor, session.getDataSource(), monitor1 -> {
-                try {
-                    statistics = dataContainer.readData(
-                        executionSource,
-                        session,
-                        executionSource.getExecutionController().getDataReceiver(),
-                        executionSource.getUseDataFilter(),
-                        offset,
-                        maxRows,
-                        finalFlags,
-                        0);
-                } catch (Throwable e) {
-                    throw new InvocationTargetException(e);
+        try {
+            if (!getDataSourceContainer().isExtraMetadataReadEnabled()) {
+                if (dataContainer instanceof DBSEntity entity) {
+                    DBVUtils.cacheVirtualKeyAttributes(monitor, entity);
                 }
-            });
+                monitor = new LocalCacheProgressMonitor(monitor);
+            }
+
+            try (DBCSession session = getExecutionContext().openSession(
+                monitor,
+                dataFilter != null && dataFilter.hasFilters() ? DBCExecutionPurpose.USER_FILTERED : DBCExecutionPurpose.USER,
+                NLS.bind(ResultSetMessages.controls_rs_pump_job_context_name, dataContainer.toString())))
+            {
+                monitor.subTask("Read data from container");
+                DBExecUtils.tryExecuteRecover(monitor, session.getDataSource(), monitor1 -> {
+                    try {
+                        statistics = dataContainer.readData(
+                            executionSource,
+                            session,
+                            executionSource.getExecutionController().getDataReceiver(),
+                            executionSource.getUseDataFilter(),
+                            offset,
+                            maxRows,
+                            finalFlags,
+                            0);
+                    } catch (Throwable e) {
+                        throw new InvocationTargetException(e);
+                    }
+                });
+            }
         } catch (Throwable e) {
             error = e;
         } finally {

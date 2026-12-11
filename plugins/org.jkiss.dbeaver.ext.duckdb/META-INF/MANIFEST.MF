@@ -7,12 +7,18 @@ Bundle-Release-Date: 20261221
 Require-Bundle: org.jkiss.dbeaver.model,
  org.jkiss.dbeaver.model.sql,
  org.jkiss.dbeaver.ext.generic,
- org.jkiss.dbeaver.data.gis
+ org.jkiss.dbeaver.data.gis,
+ org.eclipse.equinox.security,
+ org.commonmark;bundle-version="[0.33.0,0.34.0)",
+ org.commonmark.ext-gfm-tables;bundle-version="[0.33.0,0.34.0)",
+ org.apache.pdfbox;bundle-version="[3.0.8,4.0.0)",
+ org.apache.pdfbox.io;bundle-version="[3.0.8,4.0.0)"
 Import-Package: org.jkiss.code,
  org.jkiss.dbeaver.model.sql.format
 Bundle-ActivationPolicy: lazy
 Bundle-RequiredExecutionEnvironment: JavaSE-25
 Bundle-Vendor: DBeaver Corp
 Export-Package: org.jkiss.dbeaver.ext.duckdb.model,
- org.jkiss.dbeaver.ext.duckdb.model.data
+ org.jkiss.dbeaver.ext.duckdb.model.data,
+ org.jkiss.dbeaver.ext.duckdb.s3
 Automatic-Module-Name: org.jkiss.dbeaver.ext.duckdb

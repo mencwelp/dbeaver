@@ -92,4 +92,21 @@
         </authModel>
     </extension>
 
+    <extension point="org.jkiss.dbeaver.task">
+        <category id="snowflakeTool" name="Snowflake" icon="icons/snowflake_icon.png"/>
+        <task
+            id="snowflakeToolTableTruncate"
+            name="%task.table.truncate.name"
+            description="%task.table.truncate.description"
+            icon="platform:/plugin/org.jkiss.dbeaver.model/icons/tree/admin.svg"
+            type="snowflakeTool"
+            handler="org.jkiss.dbeaver.ext.snowflake.tasks.SnowflakeToolTableTruncate"
+            requiresMutability="true"
+            confirmationMessage="%task.table.truncate.confirmation">
+            <datasource id="snowflake"/>
+            <datasource id="snowflake_ee"/>
+            <objectType name="org.jkiss.dbeaver.ext.generic.model.GenericTable" if="object.persisted"/>
+        </task>
+    </extension>
+
 </plugin>

@@ -4,6 +4,8 @@ setlocal DisableDelayedExpansion
 for %%D in ("%~dp0..") do set "projectDir=%%~fD"
 for %%D in ("%projectDir%\..") do set "workspaceDir=%%~fD"
 for %%D in ("%projectDir%") do set "visitedDependency.%%~nxD=1"
+for /d %%J in ("%workspaceDir%\jdk-25\*") do if exist "%%~fJ\bin\javac.exe" set "JAVA_HOME=%%~fJ"
+if defined JAVA_HOME set "PATH=%JAVA_HOME%\bin;%PATH%"
 
 where git >nul 2>&1
 if errorlevel 1 (
@@ -14,7 +16,7 @@ if errorlevel 1 (
 call :cloneDependencies "%projectDir%"
 if errorlevel 1 goto exitWithStatus
 
-call "%workspaceDir%\dbeaver-common\mvnw.cmd" clean package -Pproduct-dbeaver-ce,product-dbeaver-eclipse-ce,eclipse-babel -T 1C -f "%projectDir%\product\aggregate"
+call "%workspaceDir%\dbeaver-common\mvnw.cmd" clean package -Pproduct-dbeaver-ce,product-dbeaver-eclipse-ce -T 1C -f "%projectDir%\product\aggregate"
 exit /b %errorlevel%
 
 :cloneDependencies
