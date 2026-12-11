@@ -1,6 +1,6 @@
 /*
  * DBeaver - Universal Database Manager
- * Copyright (C) 2010-2024 DBeaver Corp and others
+ * Copyright (C) 2010-2026 DBeaver Corp and others
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -20,6 +20,7 @@ import org.eclipse.swt.graphics.Font;
 import org.eclipse.swt.graphics.GC;
 import org.eclipse.swt.graphics.Image;
 import org.eclipse.swt.graphics.Rectangle;
+import org.jkiss.code.NotNull;
 import org.jkiss.dbeaver.ui.DBeaverIcons;
 import org.jkiss.dbeaver.ui.UIIcon;
 import org.jkiss.dbeaver.ui.UITextUtils;
@@ -39,29 +40,26 @@ class GridRowRenderer extends AbstractRenderer {
     public static final int EXPANDER_SPACING = 2;
     public static final int LEVEL_SPACING = EXPANDED_BOUNDS.width;
 
-    public GridRowRenderer(LightGrid grid) {
+    public GridRowRenderer(@NotNull LightGrid grid) {
         super(grid);
     }
 
     public void paint(
-        GC gc,
-        Rectangle bounds,
+        @NotNull GC gc,
+        @NotNull Rectangle bounds,
         boolean selected,
         int level,
-        IGridContentProvider.ElementState state,
-        IGridRow element)
-    {
+        @NotNull IGridContentProvider.ElementState state,
+        @NotNull IGridRow element
+    ) {
         gc.setBackground(grid.getLabelProvider().getHeaderBackground(element, selected));
         gc.fillRectangle(bounds.x, bounds.y, bounds.width, bounds.height + 1);
 
         {
             gc.setForeground(grid.getLabelProvider().getHeaderBorder(element));
 
-            gc.drawLine(
-                bounds.x + bounds.width - 1,
-                bounds.y,
-                bounds.x + bounds.width - 1,
-                bounds.y + bounds.height - 1);
+            int divider = grid.getRowHeaderBorderX(bounds.x, bounds.width);
+            gc.drawLine(divider, bounds.y, divider, bounds.y + bounds.height - 1);
             gc.drawLine(
                 bounds.x,
                 bounds.y + bounds.height - 1,
@@ -75,7 +73,7 @@ class GridRowRenderer extends AbstractRenderer {
         }
         if (state != IGridContentProvider.ElementState.NONE) {
             Image expandImage = state == IGridContentProvider.ElementState.EXPANDED ? IMG_COLLAPSE : IMG_EXPAND;
-            gc.drawImage(expandImage, x, bounds.y + (bounds.height - EXPANDED_BOUNDS.height) / 2);
+            gc.drawImage(expandImage, bounds.x + x, bounds.y + (bounds.height - EXPANDED_BOUNDS.height) / 2);
             x += EXPANDED_BOUNDS.width + EXPANDER_SPACING;
         } else if (grid.getContentProvider().isElementExpandable(element) && level == 0) {
             x += EXPANDED_BOUNDS.width + EXPANDER_SPACING;
@@ -84,8 +82,9 @@ class GridRowRenderer extends AbstractRenderer {
         Image image = grid.getLabelProvider().getImage(element);
 
         if (image != null) {
-            gc.drawImage(image, x, bounds.y + (bounds.height - image.getBounds().height) / 2);
-            x += image.getBounds().width + IMAGE_SPACING;
+            Rectangle imageBounds = image.getBounds();
+            gc.drawImage(image, bounds.x + x, bounds.y + (bounds.height - imageBounds.height) / 2);
+            x += imageBounds.width + IMAGE_SPACING;
         }
 
         gc.setForeground(grid.getLabelProvider().getHeaderForeground(element, false));
@@ -127,8 +126,7 @@ class GridRowRenderer extends AbstractRenderer {
         return width;
     }
 
-    public static boolean isOverExpander(int x, int level)
-    {
+    public static boolean isOverExpander(int x, int level) {
         int expandBegin = LEFT_MARGIN + level * LEVEL_SPACING;
         int expandEnd = expandBegin + EXPANDED_BOUNDS.width;
         return x >= expandBegin && x <= expandEnd;

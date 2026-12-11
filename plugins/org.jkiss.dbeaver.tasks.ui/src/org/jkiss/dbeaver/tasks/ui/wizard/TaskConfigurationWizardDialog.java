@@ -24,11 +24,14 @@ import org.eclipse.jface.viewers.IStructuredSelection;
 import org.eclipse.jface.viewers.StructuredSelection;
 import org.eclipse.jface.wizard.IWizardPage;
 import org.eclipse.osgi.util.NLS;
+import org.eclipse.swt.layout.GridLayout;
 import org.eclipse.swt.widgets.Button;
 import org.eclipse.swt.widgets.Composite;
 import org.eclipse.swt.widgets.Control;
 import org.eclipse.ui.IWorkbenchWindow;
+import org.eclipse.ui.internal.WorkbenchMessages;
 import org.jkiss.code.NotNull;
+import org.jkiss.code.Nullable;
 import org.jkiss.dbeaver.DBException;
 import org.jkiss.dbeaver.Log;
 import org.jkiss.dbeaver.model.app.DBPProject;
@@ -56,7 +59,6 @@ public class TaskConfigurationWizardDialog extends MultiPageWizardDialog {
 
     private static final Log log = Log.getLog(TaskConfigurationWizardDialog.class);
     private TaskConfigurationWizard<?> nestedTaskWizard;
-    private TaskConfigurationWizardPageTask taskEditPage;
     private boolean editMode;
     private boolean selectorMode;
 
@@ -141,21 +143,21 @@ public class TaskConfigurationWizardDialog extends MultiPageWizardDialog {
     }
 
     @Override
-    protected void createBottomLeftArea(Composite pane) {
-        // Task management controls
-        getWizard().createTaskActions(pane, 1);
-    }
-
-    @Override
     protected void createButtonsForButtonBar(@NotNull Composite parent) {
         if (getWizard().isNewTaskEditor() || getNavPagesCount() > 1) {
             createButton(parent, IDialogConstants.BACK_ID, IDialogConstants.BACK_LABEL, false);
             createButton(parent, IDialogConstants.NEXT_ID, IDialogConstants.NEXT_LABEL, true);
         }
+        super.createButtonsForButtonBar(parent);
+    }
+
+    @Override
+    protected void createButtonsForLeftButtonBar(@NotNull Composite parent) {
+        ((GridLayout) parent.getLayout()).makeColumnsEqualWidth = false;
         if (getWizard().isTaskSaveEnabled()) {
             createButton(parent, SAVE_BUTTON_ID, TaskUIMessages.task_configuration_wizard_dialog_button_save, false).setEnabled(false);
         }
-        super.createButtonsForButtonBar(parent);
+        getWizard().createTaskActions(parent);
     }
 
     private int getNavPagesCount() {
@@ -203,7 +205,7 @@ public class TaskConfigurationWizardDialog extends MultiPageWizardDialog {
             if (!getCurrentPage().isPageComplete()) {
                 return;
             }
-            taskEditPage = getTaskPage();
+            TaskConfigurationWizardPageTask taskEditPage = getTaskPage();
             try {
                 TaskConfigurationWizard<?> nextTaskWizard = taskEditPage.getTaskWizard();
                 if (nextTaskWizard != nestedTaskWizard) {
@@ -239,14 +241,14 @@ public class TaskConfigurationWizardDialog extends MultiPageWizardDialog {
         super.updateButtons();
         var wizard = getWizard();
         wizard.updateTaskButtons();
+        Button saveButton = getButton(SAVE_BUTTON_ID);
+        if (saveButton != null && !saveButton.isDisposed()) {
+            saveButton.setEnabled(wizard.canFinish());
+        }
         if (wizard.canFinish()) {
             Button finishButton = getButton(IDialogConstants.OK_ID);
             if (finishButton != null && !finishButton.isDisposed()) {
                 getShell().setDefaultButton(finishButton);
-            }
-            Button saveButton = getButton(SAVE_BUTTON_ID);
-            if (saveButton != null && !saveButton.isDisposed()) {
-                saveButton.setEnabled(true);
             }
         }
     }
@@ -256,14 +258,11 @@ public class TaskConfigurationWizardDialog extends MultiPageWizardDialog {
         return super.createContents(parent);
     }
 
+    @Nullable
     TaskConfigurationWizardPageTask getTaskPage() {
-        if (taskEditPage != null) {
-            return taskEditPage;
-        } else {
-            IWizardPage[] pages = getWizard().getPages();
-            if (pages.length > 0 && pages[0] instanceof TaskConfigurationWizardPageTask) {
-                return (TaskConfigurationWizardPageTask)pages[0];
-            }
+        IWizardPage[] pages = getWizard().getPages();
+        if (pages.length > 0 && pages[0] instanceof TaskConfigurationWizardPageTask taskPage) {
+            return taskPage;
         }
         return null;
     }
@@ -280,7 +279,7 @@ public class TaskConfigurationWizardDialog extends MultiPageWizardDialog {
     public void setSelectorMode(boolean selectorMode) {
         this.selectorMode = selectorMode;
         if (selectorMode) {
-            setFinishButtonLabel(TaskUIMessages.task_config_wizard_dialog_button_save);
+            setFinishButtonLabel(WorkbenchMessages.Save);
         }
     }
 
@@ -365,7 +364,8 @@ public class TaskConfigurationWizardDialog extends MultiPageWizardDialog {
     ) {
         TaskTypeDescriptor taskType = TaskRegistry.getInstance().getTaskType(taskTypeId);
         if (taskType == null) {
-            DBWorkbench.getPlatformUI().showError("Bad task type", "Task type '" + taskTypeId + "' not found");
+            DBWorkbench.getPlatformUI().showError(
+                TaskUIMessages.task_type_error_title, NLS.bind(TaskUIMessages.task_type_not_found_message, taskTypeId));
             return IDialogConstants.CANCEL_ID;
         }
         try {
@@ -383,7 +383,8 @@ public class TaskConfigurationWizardDialog extends MultiPageWizardDialog {
                 return IDialogConstants.ABORT_ID;
             }
         } catch (DBException e) {
-            DBWorkbench.getPlatformUI().showError("Task create error", "Error creating task '" + taskTypeId + "'", e);
+            DBWorkbench.getPlatformUI().showError(
+                TaskUIMessages.task_create_error_title, NLS.bind(TaskUIMessages.task_create_error_message, taskTypeId), e);
             return IDialogConstants.CANCEL_ID;
         }
     }

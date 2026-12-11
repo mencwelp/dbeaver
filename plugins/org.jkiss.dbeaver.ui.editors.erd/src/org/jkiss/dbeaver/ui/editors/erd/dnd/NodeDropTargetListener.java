@@ -1,6 +1,6 @@
 /*
  * DBeaver - Universal Database Manager
- * Copyright (C) 2010-2025 DBeaver Corp and others
+ * Copyright (C) 2010-2026 DBeaver Corp and others
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -28,6 +28,7 @@ import org.eclipse.gef.RequestConstants;
 import org.eclipse.gef.dnd.AbstractTransferDropTargetListener;
 import org.eclipse.gef.requests.CreateRequest;
 import org.eclipse.gef.requests.CreationFactory;
+import org.jkiss.code.NotNull;
 import org.jkiss.dbeaver.model.DBPNamedObject;
 import org.jkiss.dbeaver.model.erd.DiagramObjectCollector;
 import org.jkiss.dbeaver.model.erd.ERDEntity;
@@ -38,6 +39,7 @@ import org.jkiss.dbeaver.ui.UIUtils;
 import org.jkiss.dbeaver.ui.dnd.DatabaseObjectTransfer;
 import org.jkiss.dbeaver.ui.editors.erd.editor.ERDEditorPart;
 import org.jkiss.dbeaver.ui.editors.erd.internal.ERDUIActivator;
+import org.jkiss.dbeaver.ui.editors.erd.internal.ERDUIMessages;
 import org.jkiss.dbeaver.ui.editors.erd.model.DiagramCollectSettingsDefault;
 import org.jkiss.dbeaver.ui.editors.erd.part.DiagramPart;
 
@@ -51,32 +53,28 @@ import java.util.List;
  */
 public class NodeDropTargetListener extends AbstractTransferDropTargetListener {
 
-    public NodeDropTargetListener(EditPartViewer viewer)
-    {
+    public NodeDropTargetListener(@NotNull EditPartViewer viewer) {
         super(viewer, DatabaseObjectTransfer.getInstance());
     }
 
     @Override
-    protected void updateTargetRequest()
-    {
+    protected void updateTargetRequest() {
 
     }
 
     @Override
-    protected Request createTargetRequest()
-    {
+    protected Request createTargetRequest() {
         CreateRequest request = new CreateRequest();
         request.setFactory(new CreationFactory() {
             @Override
-            public Object getNewObject()
-            {
+            public Object getNewObject() {
                 Collection<DBPNamedObject> objects = DatabaseObjectTransfer.getInstance().getObject();
                 ERDEditorPart editor = ((DiagramPart) getViewer().getRootEditPart().getContents()).getEditor();
-                if (objects == null) {
+                if (objects == null || editor == null || editor.getDiagram() == null) {
                     return null;
                 }
 
-                DBRRunnableWithResult<List<ERDEntity>> collector = new DBRRunnableWithResult<List<ERDEntity>>() {
+                DBRRunnableWithResult<List<ERDEntity>> collector = new DBRRunnableWithResult<>() {
                     @Override
                     public void run(DBRProgressMonitor monitor) {
                         result = DiagramObjectCollector.generateEntityList(
@@ -86,13 +84,15 @@ public class NodeDropTargetListener extends AbstractTransferDropTargetListener {
                             objects,
                             new DiagramCollectSettingsDefault(),
                             true,
-                            editor.isERD());
+                            editor.isERD()
+                        );
                     }
                 };
                 try {
                     UIUtils.runInProgressService(collector);
                 } catch (InvocationTargetException e) {
-                    DBWorkbench.getPlatformUI().showError("Entity collect error", "Error during diagram entities collect", e);
+                    DBWorkbench.getPlatformUI().showError(ERDUIMessages.erd_entity_collect_error_title,
+                        ERDUIMessages.erd_entity_collect_error_message, e);
                 } catch (InterruptedException e) {
                     // ignore
                 }
@@ -103,8 +103,8 @@ public class NodeDropTargetListener extends AbstractTransferDropTargetListener {
                         statuses.add(new Status(Status.ERROR, ERDUIActivator.PLUGIN_ID, error));
                     }
                     DBWorkbench.getPlatformUI().showError(
-                        "Diagram request error",
-                        "Error(s) occurred during diagram request. If these errors are recoverable then fix errors and then repeat request",
+                        ERDUIMessages.erd_diagram_request_error_title,
+                        ERDUIMessages.erd_diagram_request_error_message,
                         new MultiStatus(ERDUIActivator.PLUGIN_ID, 0, statuses.toArray(new IStatus[0]), null, null)
                     );
                     editor.getDiagram().clearErrorMessages();
@@ -113,8 +113,7 @@ public class NodeDropTargetListener extends AbstractTransferDropTargetListener {
             }
 
             @Override
-            public Object getObjectType()
-            {
+            public Object getObjectType() {
                 return RequestConstants.REQ_CREATE;
             }
         });
@@ -123,4 +122,3 @@ public class NodeDropTargetListener extends AbstractTransferDropTargetListener {
     }
 
 }
-

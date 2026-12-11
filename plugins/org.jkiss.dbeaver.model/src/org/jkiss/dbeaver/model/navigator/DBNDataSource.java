@@ -1,6 +1,6 @@
 /*
  * DBeaver - Universal Database Manager
- * Copyright (C) 2010-2025 DBeaver Corp and others
+ * Copyright (C) 2010-2026 DBeaver Corp and others
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -21,12 +21,16 @@ import org.jkiss.code.Nullable;
 import org.jkiss.dbeaver.DBException;
 import org.jkiss.dbeaver.model.*;
 import org.jkiss.dbeaver.model.app.DBPProject;
+import org.jkiss.dbeaver.model.connection.DBPDriverWithLazyIcon;
+import org.jkiss.dbeaver.model.connection.DBPDriverWithLicense;
 import org.jkiss.dbeaver.model.navigator.meta.DBXTreeItem;
 import org.jkiss.dbeaver.model.navigator.meta.DBXTreeNode;
 import org.jkiss.dbeaver.model.net.DBWUtils;
 import org.jkiss.dbeaver.model.runtime.DBRProgressListener;
 import org.jkiss.dbeaver.model.runtime.DBRProgressMonitor;
 import org.jkiss.dbeaver.model.struct.DBSObject;
+import org.jkiss.dbeaver.model.struct.DBSObjectState;
+import org.jkiss.dbeaver.runtime.DBWorkbench;
 import org.jkiss.utils.CommonUtils;
 
 import java.util.Collection;
@@ -35,25 +39,31 @@ import java.util.List;
 /**
  * DBNDataSource
  */
-public class DBNDataSource extends DBNDatabaseNode implements DBNContainer, DBPAdaptable
-{
+public class DBNDataSource extends DBNDatabaseNode implements DBNContainer, DBPAdaptable {
     private static final boolean USE_ICON_DECORATIONS = false; // Disabled in #9384
 
     private final DBPDataSourceContainer dataSource;
     private final DBXTreeNode treeRoot;
+    private DBPDriverWithLicense licensedDriver;
+    private boolean licenseListenerDisposed;
+    private final Runnable driverIconUpdateCallback = () -> {
+        DBNModel model = getModel();
+        if (model != null) {
+            model.fireNodeUpdate(this, this, DBNEvent.NodeChange.STRUCT_REFRESH);
+        }
+    };
 
-    public DBNDataSource(@NotNull DBNNode parentNode, @NotNull DBPDataSourceContainer dataSource)
-    {
+    public DBNDataSource(@NotNull DBNNode parentNode, @NotNull DBPDataSourceContainer dataSource) {
         super(parentNode);
         this.dataSource = dataSource;
         this.treeRoot = dataSource.getDriver().getNavigatorRoot();
         registerNode();
+        getLicensedDriver();
     }
 
     @Nullable
     @Override
-    public DBNNode getParentNode()
-    {
+    public DBNNode getParentNode() {
         DBPDataSourceFolder folder = dataSource.getFolder();
         if (folder != null) {
             DBNLocalFolder localFolder = ((DBNProjectDatabases) super.getParentNode()).getFolderNode(folder);
@@ -65,8 +75,14 @@ public class DBNDataSource extends DBNDatabaseNode implements DBNContainer, DBPA
     }
 
     @Override
-    protected void dispose(boolean reflect)
-    {
+    protected void dispose(boolean reflect) {
+        synchronized (this) {
+            licenseListenerDisposed = true;
+            if (licensedDriver != null) {
+                licensedDriver.removeLicenseChangeListener(driverIconUpdateCallback);
+                licensedDriver = null;
+            }
+        }
         unregisterNode(reflect);
 
         super.dispose(reflect);
@@ -105,8 +121,8 @@ public class DBNDataSource extends DBNDatabaseNode implements DBNContainer, DBPA
             return null;
         }
         DBXTreeNode childNode = metaChildren.getFirst();
-        if (childNode instanceof DBXTreeItem) {
-            return getChildrenClass((DBXTreeItem) childNode);
+        if (childNode instanceof DBXTreeItem ti) {
+            return getChildrenClass(ti);
         }
         return null;
     }
@@ -129,13 +145,6 @@ public class DBNDataSource extends DBNDatabaseNode implements DBNContainer, DBPA
     public String getNodeFullName()
     {
         return getNodeDisplayName();
-    }
-
-    @NotNull
-    @Deprecated
-    @Override
-    public String getNodeItemPath() {
-        return makeDataSourceItemPath(dataSource);
     }
 
     @Override
@@ -170,13 +179,20 @@ public class DBNDataSource extends DBNDatabaseNode implements DBNContainer, DBPA
     @Nullable
     @Override
     public DBPImage getNodeIcon() {
+        DBPDriverWithLicense currentLicensedDriver = getLicensedDriver();
+        if (dataSource.getDriver() instanceof DBPDriverWithLazyIcon lazyIcon) {
+            lazyIcon.loadIcon(driverIconUpdateCallback);
+        }
         DBPImage image = super.getNodeIcon();
+        if (image != null && currentLicensedDriver != null && currentLicensedDriver.isLicenseInvalid()) {
+            image = DBNModel.getStateOverlayImage(image, DBSObjectState.INVALID);
+        }
         if (USE_ICON_DECORATIONS) {
             boolean hasNetworkHandlers = hasNetworkHandlers();
             if (dataSource.isConnectionReadOnly() || hasNetworkHandlers) {
-                if (image instanceof DBIconComposite) {
-                    ((DBIconComposite) image).setTopRight(hasNetworkHandlers ? DBIcon.OVER_EXTERNAL : null);
-                    ((DBIconComposite) image).setBottomLeft(dataSource.isConnectionReadOnly() ? DBIcon.OVER_LOCK : null);
+                if (image instanceof DBIconComposite ic) {
+                    ic.setTopRight(hasNetworkHandlers ? DBIcon.OVER_EXTERNAL : null);
+                    ic.setBottomLeft(dataSource.isConnectionReadOnly() ? DBIcon.OVER_LOCK : null);
                 } else {
                     image = new DBIconComposite(
                         image,
@@ -189,6 +205,24 @@ public class DBNDataSource extends DBNDatabaseNode implements DBNContainer, DBPA
             }
         }
         return image;
+    }
+
+    @Nullable
+    private synchronized DBPDriverWithLicense getLicensedDriver() {
+        if (licenseListenerDisposed) {
+            return null;
+        }
+        DBPDriverWithLicense currentDriver = dataSource.getDriver() instanceof DBPDriverWithLicense driver ? driver : null;
+        if (licensedDriver != currentDriver) {
+            if (licensedDriver != null) {
+                licensedDriver.removeLicenseChangeListener(driverIconUpdateCallback);
+            }
+            licensedDriver = currentDriver;
+            if (licensedDriver != null) {
+                licensedDriver.addLicenseChangeListener(driverIconUpdateCallback);
+            }
+        }
+        return licensedDriver;
     }
 
     public boolean hasNetworkHandlers() {
@@ -219,10 +253,9 @@ public class DBNDataSource extends DBNDatabaseNode implements DBNContainer, DBPA
     }
 
     @Override
-    public void rename(@NotNull DBRProgressMonitor monitor, @NotNull String newName)
-    {
+    public void rename(@NotNull DBRProgressMonitor monitor, @NotNull String newName) throws DBException {
         dataSource.setName(newName);
-        dataSource.persistConfiguration();
+        dataSource.getRegistry().updateDataSource(dataSource, false);
         dataSource.fireEvent(new DBPEvent(DBPEvent.Action.OBJECT_UPDATE, dataSource, null));
     }
 
@@ -244,20 +277,24 @@ public class DBNDataSource extends DBNDatabaseNode implements DBNContainer, DBPA
     @Override
     public boolean supportsDrop(@Nullable DBNNode otherNode) {
         return otherNode == null || otherNode instanceof DBNDataSource ||
-            (dataSource.getFolder() != null && otherNode instanceof DBNLocalFolder oln &&
-                oln.getFolder().canMoveTo(dataSource.getFolder()));
+            (otherNode instanceof DBNLocalFolder oln &&
+                oln.getDataSourceRegistry() == dataSource.getRegistry() &&
+                (dataSource.getFolder() == null || oln.getFolder().canMoveTo(dataSource.getFolder())));
     }
 
     @Override
     public void dropNodes(@NotNull DBRProgressMonitor monitor, @NotNull Collection<DBNNode> nodes) {
         DBPDataSourceFolder folder = dataSource.getFolder();
         for (DBNNode node : nodes) {
-            if (node instanceof DBNDataSource) {
-                if (!((DBNDataSource) node).moveToFolder(getOwnerProject(), folder)) {
+            if (node instanceof DBNDataSource dsNode) {
+                if (dsNode.getDataSourceContainer().getFolder() == folder) {
+                    continue;
+                }
+                if (!dsNode.moveToFolder(getOwnerProject(), folder)) {
                     return;
                 }
-            } else if (node instanceof DBNLocalFolder) {
-                ((DBNLocalFolder) node).getFolder().setParent(dataSource.getFolder());
+            } else if (node instanceof DBNLocalFolder lfNode) {
+                lfNode.getFolder().setParent(dataSource.getFolder());
             }
         }
         DBNModel.updateConfigAndRefreshDatabases(this);
@@ -270,6 +307,9 @@ public class DBNDataSource extends DBNDatabaseNode implements DBNContainer, DBPA
             return false;
         }
         dataSource.setFolder(folder);
+        if (DBWorkbench.isDistributed()) {
+            return dataSource.persistConfiguration(false);
+        }
         return true;
     }
 
@@ -297,16 +337,11 @@ public class DBNDataSource extends DBNDatabaseNode implements DBNContainer, DBPA
 
     public static DBNDataSource getDataSourceNode(DBNNode node) {
         for (DBNNode pn = node; pn != null; pn = pn.getParentNode()) {
-            if (pn instanceof DBNDataSource) {
-                return (DBNDataSource) pn;
+            if (pn instanceof DBNDataSource dsNode) {
+                return dsNode;
             }
         }
         return null;
-    }
-
-    @NotNull
-    public static String makeDataSourceItemPath(DBPDataSourceContainer dataSource) {
-        return NodePathType.database.getPrefix() + DBNUtils.encodeNodePath(dataSource.getId());
     }
 
 }

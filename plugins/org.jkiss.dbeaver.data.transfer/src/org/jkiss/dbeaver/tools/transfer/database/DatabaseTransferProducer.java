@@ -1,6 +1,6 @@
 /*
  * DBeaver - Universal Database Manager
- * Copyright (C) 2010-2025 DBeaver Corp and others
+ * Copyright (C) 2010-2026 DBeaver Corp and others
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -40,6 +40,7 @@ import org.jkiss.dbeaver.model.struct.DBSDataContainer;
 import org.jkiss.dbeaver.model.struct.DBSEntity;
 import org.jkiss.dbeaver.model.task.DBTTask;
 import org.jkiss.dbeaver.model.task.DBTaskUtils;
+import org.jkiss.dbeaver.runtime.DBInterruptedException;
 import org.jkiss.dbeaver.runtime.DBWorkbench;
 import org.jkiss.dbeaver.tools.transfer.IDataTransferConsumer;
 import org.jkiss.dbeaver.tools.transfer.IDataTransferNodePrimary;
@@ -48,12 +49,14 @@ import org.jkiss.dbeaver.tools.transfer.IDataTransferProducer;
 import org.jkiss.dbeaver.tools.transfer.internal.DTMessages;
 import org.jkiss.dbeaver.tools.transfer.serialize.DTObjectSerializer;
 import org.jkiss.dbeaver.tools.transfer.serialize.SerializerContext;
+import org.jkiss.dbeaver.tools.transfer.stream.StreamTransferConsumer;
 import org.jkiss.dbeaver.utils.GeneralUtils;
 import org.jkiss.utils.CommonUtils;
 
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.lang.reflect.InvocationTargetException;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -181,8 +184,9 @@ public class DatabaseTransferProducer implements IDataTransferProducer<DatabaseP
         @NotNull IDataTransferConsumer consumer,
         @Nullable IDataTransferProcessor processor,
         @NotNull DatabaseProducerSettings settings,
-        @Nullable DBTTask task)
-        throws DBException {
+        @Nullable DBTTask task,
+        long maxRows
+    ) throws DBException {
         String contextTask = DTMessages.data_transfer_wizard_job_task_export;
 
         DBSDataContainer databaseObject = getDatabaseObject();
@@ -193,6 +197,8 @@ public class DatabaseTransferProducer implements IDataTransferProducer<DatabaseP
         assert (dataSource != null);
 
         DBExecUtils.tryExecuteRecover(monitor1, dataSource, monitor -> {
+            checkCanceled(monitor);
+
             long readFlags = DBSDataContainer.FLAG_NONE;
 
             var useFetchedRows = settings.getFetchedRowsPolicy();
@@ -206,13 +212,23 @@ public class DatabaseTransferProducer implements IDataTransferProducer<DatabaseP
                 }
             }
 
-            boolean newConnection = settings.isOpenNewConnections() && !getDatabaseObject().getDataSource().getContainer().getDriver().isEmbedded();
-            boolean forceDataReadTransactions = Boolean.TRUE.equals(dataSource.getDataSourceFeature(DBPDataSource.FEATURE_LOB_REQUIRE_TRANSACTIONS));
+            boolean newConnection = settings.isOpenNewConnections() && !getDatabaseObject().getDataSource().getContainer().getDriver()
+                .isEmbedded();
+            final boolean forceDataReadTransactions
+                = Boolean.TRUE.equals(dataSource.getDataSourceFeature(DBPDataSource.FEATURE_LOB_REQUIRE_TRANSACTIONS));
             boolean selectiveExportFromUI = useFetchedRows != null;
+            final boolean extractInSegments = useFetchedRows == null &&
+                settings.getExtractType() == DatabaseProducerSettings.ExtractType.SEGMENTS;
+            final boolean prepareColumnMetadata = !selectiveExportFromUI && settings.getFetchSize() > 0
+                && consumer instanceof StreamTransferConsumer
+                && Boolean.TRUE.equals(dataSource.getDataSourceFeature(
+                    DBPDataSource.FEATURE_JDBC_TABLE_READ_REQUIRES_PREPARED_COLUMN_METADATA));
+            final boolean attemptSQLPagination = extractInSegments && Boolean.TRUE.equals(dataSource.getDataSourceFeature(
+                DBPDataSource.FEATURE_JDBC_ATTEMPT_LIMIT_TRANSFORMER_FOR_PAGINATED_TABLE_READ));
 
             DBCExecutionContext context;
-            if (dataContainer instanceof DBPContextProvider) {
-                context = ((DBPContextProvider) dataContainer).getExecutionContext();
+            if (dataContainer instanceof DBPContextProvider contextProvider) {
+                context = contextProvider.getExecutionContext();
             } else {
                 context = DBUtils.getDefaultContext(dataContainer, false);
             }
@@ -220,7 +236,8 @@ public class DatabaseTransferProducer implements IDataTransferProducer<DatabaseP
                 throw new DBCException("Can't retrieve execution context from data container " + dataContainer);
             }
             if (!selectiveExportFromUI && newConnection) {
-                context = DBUtils.getObjectOwnerInstance(getDatabaseObject()).openIsolatedContext(monitor, "Data transfer producer", context);
+                context = DBUtils.getObjectOwnerInstance(getDatabaseObject())
+                    .openIsolatedContext(monitor, "Data transfer producer", context);
                 DBExecUtils.setExecutionContextDefaults(monitor, dataSource, context, defaultCatalog, null, defaultSchema);
             }
             if (task != null) {
@@ -231,7 +248,7 @@ public class DatabaseTransferProducer implements IDataTransferProducer<DatabaseP
                 Boolean oldAutoCommit = null;
                 DBCSavepoint savepoint = null;
                 try {
-                    AbstractExecutionSource transferSource = new AbstractExecutionSource(dataContainer, context, consumer);
+                    TransferExecutionSource transferSource = new TransferExecutionSource(dataContainer, context, consumer);
                     if (!selectiveExportFromUI && (newConnection || forceDataReadTransactions)) {
                         // Turn off auto-commit in source DB
                         // Auto-commit has to be turned off because some drivers allows to read LOBs and
@@ -252,9 +269,11 @@ public class DatabaseTransferProducer implements IDataTransferProducer<DatabaseP
                     }
                     long totalRows = 0;
                     if (settings.isQueryRowCount() && dataContainer.isFeatureSupported(DBSDataContainer.FEATURE_DATA_COUNT)) {
+                        checkCanceled(monitor);
                         monitor.beginTask(DTMessages.data_transfer_wizard_job_task_retrieve, 1);
                         try {
                             totalRows = dataContainer.countData(transferSource, session, dataFilter, readFlags);
+                            checkCanceled(monitor);
                         } catch (Throwable e) {
                             log.warn("Can't retrieve row count from '" + dataContainer.getName() + "'", e);
                             try {
@@ -274,19 +293,39 @@ public class DatabaseTransferProducer implements IDataTransferProducer<DatabaseP
 
                     try {
                         monitor.subTask("Read data");
+                        if (prepareColumnMetadata) {
+                            transferSource.setContextAttribute(DBSDataContainer.CONTEXT_READ_PREPARED_COLUMN_METADATA, Boolean.TRUE);
+                        }
+                        if (attemptSQLPagination) {
+                            transferSource.setContextAttribute(DBSDataContainer.CONTEXT_READ_ATTEMPT_LIMIT_TRANSFORMER, Boolean.TRUE);
+                        }
 
                         // Perform export
-                        if (settings.getExtractType() == DatabaseProducerSettings.ExtractType.SINGLE_QUERY) {
+                        if (!extractInSegments) {
+                            checkCanceled(monitor);
                             // Just do it in single query
-                            producerStatistics.accumulate(dataContainer.readData(transferSource, session, consumer, dataFilter, -1, -1, readFlags, settings.getFetchSize()));
+                            producerStatistics.accumulate(dataContainer.readData(
+                                transferSource,
+                                session,
+                                consumer,
+                                dataFilter,
+                                -1,
+                                maxRows,
+                                readFlags,
+                                settings.getFetchSize()
+                            ));
+                            checkCanceled(monitor);
                         } else {
                             // Read all data by segments
                             long offset = 0;
                             int segmentSize = settings.getSegmentSize();
                             for (; ; ) {
+                                checkCanceled(monitor);
                                 DBCStatistics statistics = dataContainer.readData(
-                                    transferSource, session, consumer, dataFilter, offset, segmentSize, readFlags, settings.getFetchSize());
-                                if (statistics == null || statistics.getRowsFetched() < segmentSize) {
+                                    transferSource, session, consumer, dataFilter, offset, segmentSize, readFlags,
+                                    settings.getFetchSize());
+                                checkCanceled(monitor);
+                                if (statistics.getRowsFetched() < segmentSize) {
                                     // Done
                                     break;
                                 }
@@ -295,6 +334,9 @@ public class DatabaseTransferProducer implements IDataTransferProducer<DatabaseP
                             }
                         }
                     } finally {
+                        if (prepareColumnMetadata) {
+                            transferSource.removeContextAttribute(DBSDataContainer.CONTEXT_READ_PREPARED_COLUMN_METADATA);
+                        }
                         monitor.done();
                     }
 
@@ -319,6 +361,58 @@ public class DatabaseTransferProducer implements IDataTransferProducer<DatabaseP
                 }
             }
         });
+    }
+
+    private static void checkCanceled(@NotNull DBRProgressMonitor monitor) throws DBInterruptedException {
+        if (monitor.isCanceled()) {
+            throw new DBInterruptedException("Data transfer was canceled");
+        }
+    }
+
+    public static final class TransferExecutionSource extends AbstractExecutionSource implements DBPContextWithAttributes {
+
+        @Nullable
+        private Map<String, Object> contextAttributes;
+
+        public TransferExecutionSource(
+            @NotNull DBSDataContainer dataContainer,
+            @NotNull DBCExecutionContext executionContext,
+            @NotNull Object controller
+        ) {
+            super(dataContainer, executionContext, controller);
+        }
+
+        @NotNull
+        @Override
+        public Map<String, ?> getContextAttributes() {
+            return contextAttributes == null ? Collections.emptyMap() :
+                Collections.unmodifiableMap(new LinkedHashMap<>(contextAttributes));
+        }
+
+        @Nullable
+        @SuppressWarnings("unchecked")
+        @Override
+        public <T> T getContextAttribute(@NotNull String attributeName) {
+            return contextAttributes == null ? null : (T) contextAttributes.get(attributeName);
+        }
+
+        @Override
+        public <T> void setContextAttribute(@NotNull String attributeName, @Nullable T attributeValue) {
+            if (contextAttributes == null) {
+                contextAttributes = new LinkedHashMap<>();
+            }
+            contextAttributes.put(attributeName, attributeValue);
+        }
+
+        @Override
+        public void removeContextAttribute(@NotNull String attributeName) {
+            if (contextAttributes != null) {
+                contextAttributes.remove(attributeName);
+                if (contextAttributes.isEmpty()) {
+                    contextAttributes = null;
+                }
+            }
+        }
     }
 
     @Override
@@ -407,7 +501,7 @@ public class DatabaseTransferProducer implements IDataTransferProducer<DatabaseP
                                 producer.dataSourceContainer = DBUtils.findDataSourceByObjectId(project, id);
                                 if (producer.dataSourceContainer != null && !serializeContext.isDataSourceFailed(producer.dataSourceContainer)) {
                                     try {
-                                        producer.dataContainer = (DBSDataContainer) DBUtils.findObjectById(monitor, project, id);
+                                        producer.dataContainer = (DBSDataContainer) DBUtils.findObjectById(monitor, project, id, true);
                                     } catch (DBException e) {
                                         serializeContext.addError(e);
                                         serializeContext.addDataSourceFail(producer.dataSourceContainer);

@@ -22,12 +22,16 @@ import org.eclipse.osgi.util.NLS;
 public class HANAMessages extends NLS {
     private static final String BUNDLE_NAME = "org.jkiss.dbeaver.ext.hana.internal.HANAMessages"; //$NON-NLS-1$
 
+    public static String warning_title;
+
     public static String dialog_user_expired_password_change_label;
     public static String dialog_user_expired_password_empty_input;
     public static String dialog_user_expired_password_error_title;
     public static String dialog_user_expired_password_error_message;
     public static String dialog_invalid_license_input_title;
     public static String dialog_invalid_license_input_label;
+    public static String dialog_invalid_license_input_label_systemdb;
+    public static String dialog_invalid_license_input_label_tenantdb;
     public static String dialog_invalid_license_empty_input;
     public static String dialog_invalid_license_error_title;
     public static String dialog_invalid_license_error_message;

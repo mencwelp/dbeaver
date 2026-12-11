@@ -1,6 +1,6 @@
 /*
  * DBeaver - Universal Database Manager
- * Copyright (C) 2010-2024 DBeaver Corp and others
+ * Copyright (C) 2010-2026 DBeaver Corp and others
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -113,6 +113,7 @@ public class StreamConsumerSettings implements IDataTransferConsumerSettings {
 
     public static final String PROP_EXTRACT_IMAGES = "extractImages";
     public static final String PROP_FILE_EXTENSION = "extension";
+    public static final String PROP_LOB_ENCODING = "lobEncoding";
 
     private static final String SETTING_VALUE_FORMAT = "valueFormat"; //$NON-NLS-1$
     private static final String DATA_FILE_CONFLICT_BEHAVIOR = "dataFileConflictBehavior"; //$NON-NLS-1$
@@ -158,7 +159,8 @@ public class StreamConsumerSettings implements IDataTransferConsumerSettings {
     public BlobFileConflictBehavior getBlobFileConflictBehavior() {
         return blobFileConflictBehavior;
     }
-    
+
+    @Nullable
     @Override
     public ConsumerRuntimeParameters prepareRuntimeParameters() {
         return new ConsumerRuntimeParameters();
@@ -307,9 +309,13 @@ public class StreamConsumerSettings implements IDataTransferConsumerSettings {
     }
 
     @Override
-    public void loadSettings(DBRRunnableContext runnableContext, DataTransferSettings dataTransferSettings, Map<String, Object> settings) {
+    public void loadSettings(
+        @NotNull DBRRunnableContext runnableContext,
+        @NotNull DataTransferSettings dataTransferSettings,
+        @NotNull Map<String, Object> settings
+    ) {
         lobExtractType = CommonUtils.valueOf(LobExtractType.class, CommonUtils.toString(settings.get("lobExtractType")), LobExtractType.INLINE);
-        lobEncoding = CommonUtils.valueOf(LobEncoding.class, CommonUtils.toString(settings.get("lobEncoding")), LobEncoding.BINARY);
+        lobEncoding = CommonUtils.valueOf(LobEncoding.class, CommonUtils.toString(settings.get(PROP_LOB_ENCODING)), LobEncoding.BINARY);
 
         outputFolder = CommonUtils.toString(settings.get("outputFolder"), outputFolder);
         outputFilePattern = CommonUtils.toString(settings.get("outputFilePattern"), outputFilePattern);
@@ -401,9 +407,9 @@ public class StreamConsumerSettings implements IDataTransferConsumerSettings {
     }
 
     @Override
-    public void saveSettings(Map<String, Object> settings) {
+    public void saveSettings(@NotNull Map<String, Object> settings) {
         settings.put("lobExtractType", lobExtractType.name());
-        settings.put("lobEncoding", lobEncoding.name());
+        settings.put(PROP_LOB_ENCODING, lobEncoding.name());
         // settings.put("appendToFile", appendToFileEnd);
         settings.put(DATA_FILE_CONFLICT_BEHAVIOR, dataFileConflictBehavior.name());
         settings.put(BLOB_FILE_CONFLICT_BEHAVIOR, blobFileConflictBehavior.name());
@@ -440,7 +446,8 @@ public class StreamConsumerSettings implements IDataTransferConsumerSettings {
             settings.put("eventProcessors", eventProcessors);
         }
     }
-    
+
+    @NotNull
     @Override
     public String getSettingsSummary() {
         StringBuilder summary = new StringBuilder();

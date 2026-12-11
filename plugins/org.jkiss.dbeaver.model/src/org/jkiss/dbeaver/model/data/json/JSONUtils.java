@@ -16,8 +16,7 @@
  */
 package org.jkiss.dbeaver.model.data.json;
 
-import com.google.gson.Gson;
-import com.google.gson.GsonBuilder;
+import com.google.gson.*;
 import com.google.gson.reflect.TypeToken;
 import com.google.gson.stream.JsonWriter;
 import org.jkiss.code.NotNull;
@@ -29,6 +28,7 @@ import java.io.IOException;
 import java.io.Reader;
 import java.lang.reflect.Type;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
 import java.time.*;
 import java.time.format.DateTimeFormatter;
@@ -50,8 +50,31 @@ public class JSONUtils {
         .withZone(ZoneId.of("UTC"));
     public static final Type MAP_TYPE_TOKEN = new TypeToken<Map<String, Object>>() {}.getType();
     public static final Type LIST_TYPE_TOKEN = TypeToken.getParameterized(List.class, MAP_TYPE_TOKEN).getType();
+
     public static final Gson GSON = new GsonBuilder().create();
     public static final Gson PRETTY_GSON = new GsonBuilder().setPrettyPrinting().create();
+
+    /**
+     * Decodes JWT claims without verifying the signature or expiration. Returns null for malformed tokens.
+     */
+    @Nullable
+    public static JsonObject parseJwtClaims(@NotNull String token) {
+        if (token.length() > 16_384) {
+            return null;
+        }
+        String[] parts = token.split("\\.", -1);
+        if (parts.length != 3 || parts[0].isEmpty() || parts[1].isEmpty() || parts[2].isEmpty()) {
+            return null;
+        }
+        try {
+            var decoder = Base64.getUrlDecoder();
+            JsonParser.parseString(new String(decoder.decode(parts[0]), StandardCharsets.UTF_8)).getAsJsonObject();
+            decoder.decode(parts[2]);
+            return JsonParser.parseString(new String(decoder.decode(parts[1]), StandardCharsets.UTF_8)).getAsJsonObject();
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
 
     public static String formatDate(Date date) {
         try {
@@ -467,5 +490,27 @@ public class JSONUtils {
         }
         return result;
     }
+
+    @NotNull
+    public static Map<String, Object> convertObjectToMap(@NotNull Object object) {
+        return convertObjectToMap(GSON, object);
+    }
+
+    @NotNull
+    public static Map<String, Object> convertObjectToMap(@NotNull Gson gson, @NotNull Object object) {
+        JsonElement jsonTree = gson.toJsonTree(object);
+        return gson.fromJson(jsonTree, MAP_TYPE_TOKEN);
+    }
+
+    @NotNull
+    public static <T> T convertMapToObject(@NotNull Map<String, Object> map, @NotNull Class<T> clazz) {
+        return convertMapToObject(GSON, map, clazz);
+    }
+
+    @NotNull
+    public static <T> T convertMapToObject(@NotNull Gson gson, @NotNull Map<String, Object> map, @NotNull Class<T> clazz) {
+        return gson.fromJson(gson.toJsonTree(map), clazz);
+    }
+
 
 }

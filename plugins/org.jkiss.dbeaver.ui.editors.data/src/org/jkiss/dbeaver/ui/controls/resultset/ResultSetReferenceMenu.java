@@ -1,6 +1,6 @@
 /*
  * DBeaver - Universal Database Manager
- * Copyright (C) 2010-2025 DBeaver Corp and others
+ * Copyright (C) 2010-2026 DBeaver Corp and others
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -22,6 +22,7 @@ import org.eclipse.core.runtime.Status;
 import org.eclipse.jface.action.Action;
 import org.eclipse.jface.action.IMenuManager;
 import org.eclipse.jface.action.Separator;
+import org.eclipse.osgi.util.NLS;
 import org.jkiss.code.NotNull;
 import org.jkiss.code.Nullable;
 import org.jkiss.dbeaver.DBException;
@@ -32,8 +33,10 @@ import org.jkiss.dbeaver.model.runtime.AbstractJob;
 import org.jkiss.dbeaver.model.runtime.DBRProgressMonitor;
 import org.jkiss.dbeaver.model.runtime.DBRRunnableWithProgress;
 import org.jkiss.dbeaver.model.runtime.VoidProgressMonitor;
-import org.jkiss.dbeaver.model.struct.*;
-import org.jkiss.dbeaver.model.virtual.DBVUtils;
+import org.jkiss.dbeaver.model.struct.DBSEntity;
+import org.jkiss.dbeaver.model.struct.DBSEntityAssociation;
+import org.jkiss.dbeaver.model.struct.DBSEntityType;
+import org.jkiss.dbeaver.model.struct.DBStructUtils;
 import org.jkiss.dbeaver.runtime.DBWorkbench;
 import org.jkiss.dbeaver.ui.DBeaverIcons;
 import org.jkiss.dbeaver.ui.EmptyAction;
@@ -44,7 +47,6 @@ import org.jkiss.utils.CommonUtils;
 
 import java.lang.reflect.InvocationTargetException;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Comparator;
 import java.util.List;
 
@@ -71,67 +73,11 @@ public class ResultSetReferenceMenu
 
         DBRRunnableWithProgress refCollector = monitor -> {
             try {
-                monitor.beginTask("Read references", 1);
-                Collection<? extends DBSEntityAssociation> refs = DBVUtils.getAllReferences(monitor, singleSource);
-                {
-                    monitor.beginTask("Check references", refs.size());
-                    for (DBSEntityAssociation ref : refs) {
-                        if (monitor.isCanceled()) {
-                            return;
-                        }
-                        monitor.subTask("Check references " + ref.getName());
-                        boolean allMatch = true;
-                        DBSEntityConstraint ownConstraint = ref.getReferencedConstraint();
-                        if (ownConstraint instanceof DBSEntityReferrer) {
-                            List<? extends DBSEntityAttributeRef> attributeReferences = ((DBSEntityReferrer) ownConstraint).getAttributeReferences(monitor);
-                            if (attributeReferences != null) {
-                                for (DBSEntityAttributeRef ownAttrRef : attributeReferences) {
-                                    if (viewer.getModel().getAttributeBinding(ownAttrRef.getAttribute()) == null) {
-                                        // Attribute is not in the list - skip this association
-                                        allMatch = false;
-                                        break;
-                                    }
-                                }
-                            } else {
-                                allMatch = false;
-                            }
-                        }
-                        if (allMatch) {
-                            references.add(ref);
-                        }
-                        monitor.worked(1);
-                    }
-                }
-                monitor.done();
+                references.addAll(DBStructUtils.readReferences(monitor, singleSource, attr -> viewer.getModel().getAttributeBinding(attr)));
                 if (monitor.isCanceled()) {
                     return;
                 }
-                monitor.beginTask("Read associations", 1);
-                Collection<? extends DBSEntityAssociation> fks = singleSource.getAssociations(monitor);
-                if (fks != null) {
-                    monitor.beginTask("Check associations", fks.size());
-                    for (DBSEntityAssociation fk : fks) {
-                        if (monitor.isCanceled()) {
-                            return;
-                        }
-                        monitor.subTask("Check association " + fk.getName());
-                        boolean allMatch = true;
-                        if (fk instanceof DBSEntityReferrer && fk.getReferencedConstraint() != null) {
-                            for (DBSEntityAttributeRef ownAttr : ((DBSEntityReferrer) fk).getAttributeReferences(monitor)) {
-                                if (viewer.getModel().getAttributeBinding(ownAttr.getAttribute()) == null) {
-                                    // Attribute is not in the list - skip this association
-                                    allMatch = false;
-                                    break;
-                                }
-                            }
-                        }
-                        if (allMatch) {
-                            associations.add(fk);
-                        }
-                        monitor.worked(1);
-                    }
-                }
-                monitor.done();
+                associations.addAll(DBStructUtils.readAssociations(monitor, singleSource, attr -> viewer.getModel().getAttributeBinding(attr)));
             } catch (DBException e) {
                 throw new InvocationTargetException(e);
             }
@@ -143,7 +89,8 @@ public class ResultSetReferenceMenu
                 UIUtils.runInProgressService(refCollector);
             }
         } catch (InvocationTargetException e) {
-            DBWorkbench.getPlatformUI().showError("Table References", "Error reading referencing tables for '" + singleSource.getName() + "'", e.getTargetException());
+            DBWorkbench.getPlatformUI().showError(ResultSetMessages.error_table_references_title,
+                NLS.bind(ResultSetMessages.error_table_references_message, singleSource.getName()), e.getTargetException());
             return;
         } catch (InterruptedException e) {
             return;

@@ -21,10 +21,8 @@ import org.eclipse.jface.action.IContributionManager;
 import org.eclipse.jface.action.Separator;
 import org.eclipse.jface.viewers.ColumnViewer;
 import org.eclipse.jface.viewers.StructuredSelection;
-import org.eclipse.osgi.util.NLS;
 import org.eclipse.swt.SWT;
 import org.eclipse.swt.custom.SashForm;
-import org.eclipse.swt.graphics.Font;
 import org.eclipse.swt.layout.GridData;
 import org.eclipse.swt.widgets.Composite;
 import org.eclipse.swt.widgets.Label;
@@ -36,7 +34,9 @@ import org.jkiss.code.Nullable;
 import org.jkiss.dbeaver.model.admin.locks.DBAServerLock;
 import org.jkiss.dbeaver.model.admin.locks.DBAServerLockItem;
 import org.jkiss.dbeaver.model.admin.locks.DBAServerLockManager;
+import org.jkiss.dbeaver.model.impl.admin.locks.LockGraph;
 import org.jkiss.dbeaver.model.impl.admin.locks.LockGraphManager;
+import org.jkiss.dbeaver.ui.BaseThemeSettings;
 import org.jkiss.dbeaver.ui.DBeaverIcons;
 import org.jkiss.dbeaver.ui.UIIcon;
 import org.jkiss.dbeaver.ui.UIUtils;
@@ -54,27 +54,34 @@ import java.util.Map;
  */
 public class LockManagerViewer {
 
-    private Font boldFont;
-    private LockListControl lockTable;
-    private LockTableDetail blockedTable;
-    private LockTableDetail blockingTable;
-    private Label blockedLabel;
-    private Label blockingLabel;
+    private final LockListControl lockTable;
+    private final LockTableDetail blockedTable;
+    private final LockTableDetail blockingTable;
+    private final Label blockedLabel;
+    private final Label blockingLabel;
     private DBAServerLock curLock;
-    private LockGraphManager graphManager;
-    private LockGraphicalView gv;
+    private Object selectedLockId;
+    private final LockGraphManager graphManager;
+    private final LockGraphicalView gv;
 
-    private AutoRefreshControl refreshControl;
+    private final AutoRefreshControl refreshControl;
 
-    private Action killAction = new Action(LocksUIMessages.actions_refresh_control_kill_waiting_session, UIUtils.getShardImageDescriptor(ISharedImages.IMG_ELCL_STOP)) {
+    private final Action killAction = new Action(
+        LocksUIMessages.actions_refresh_control_kill_waiting_session,
+        UIUtils.getShardImageDescriptor(ISharedImages.IMG_ELCL_STOP)
+    ) {
         @Override
         public void run() {
-        	if (curLock != null) {
-                DBAServerLock root = graphManager.getGraph(curLock).getLockRoot();
+            if (curLock != null) {
+                LockGraph graph = graphManager.getGraph(curLock);
+                if (graph == null) {
+                    return;
+                }
+                DBAServerLock root = graph.getLockRoot();
                 alterSession();
                 refreshLocks(root);
-                setTableLockSelect(root);        		
-        	}
+                setTableLockSelect(root);
+            }
         }
     };
 
@@ -84,23 +91,29 @@ public class LockManagerViewer {
     }
 
     public void dispose() {
+        refreshControl.cancelRefresh();
         lockTable.disposeControl();
-        UIUtils.dispose(boldFont);
+        blockedTable.disposeControl();
+        blockingTable.disposeControl();
     }
 
-    protected LockManagerViewer(IWorkbenchPart part, Composite parent, final DBAServerLockManager<DBAServerLock, DBAServerLockItem> lockManager) {
+    protected LockManagerViewer(
+        @NotNull IWorkbenchPart part,
+        @NotNull Composite parent,
+        @NotNull DBAServerLockManager<DBAServerLock, DBAServerLockItem> lockManager
+    ) {
 
 
-        refreshControl = new AutoRefreshControl(parent, lockManager.getClass().getSimpleName(), monitor -> UIUtils.syncExec(() -> refreshLocks(null)));
+        refreshControl = new AutoRefreshControl(
+            parent, lockManager.getClass().getSimpleName(), monitor -> UIUtils.syncExec(() -> refreshLocks(null)));
         this.graphManager = (LockGraphManager) lockManager;
 
-        boldFont = UIUtils.makeBoldFont(parent.getFont());
         Composite composite = UIUtils.createPlaceholder(parent, 1);
 
-        SashForm sashMain = UIUtils.createPartDivider(part, composite, UIUtils.checkSashStyle(SWT.HORIZONTAL | SWT.SMOOTH));
+        SashForm sashMain = UIUtils.createPartDivider(part, composite, SWT.HORIZONTAL | SWT.SMOOTH);
         sashMain.setLayoutData(new GridData(GridData.FILL_BOTH));
 
-        SashForm sash = UIUtils.createPartDivider(part, sashMain, UIUtils.checkSashStyle(SWT.VERTICAL | SWT.SMOOTH));
+        SashForm sash = UIUtils.createPartDivider(part, sashMain, SWT.VERTICAL | SWT.SMOOTH);
         sash.setLayoutData(new GridData(GridData.FILL_BOTH));
 
         lockTable = new LockListControl(sash, part.getSite(), lockManager, lockManager.getLocksType());
@@ -110,14 +123,14 @@ public class LockManagerViewer {
 
         lockTable.loadData();
 
-        SashForm infoSash = UIUtils.createPartDivider(part, sash, UIUtils.checkSashStyle(SWT.HORIZONTAL | SWT.SMOOTH));
+        SashForm infoSash = UIUtils.createPartDivider(part, sash, SWT.HORIZONTAL | SWT.SMOOTH);
         infoSash.setLayoutData(new GridData(GridData.FILL_BOTH));
 
         Composite cBlocked = UIUtils.createPlaceholder(infoSash, 1, 5);
 
         blockedLabel = new Label(cBlocked, SWT.NULL);
         blockedLabel.setLayoutData(new GridData(GridData.FILL_HORIZONTAL));
-        blockedLabel.setFont(boldFont);
+        blockedLabel.setFont(BaseThemeSettings.instance.baseFontBold);
 
         blockedTable = new LockTableDetail(cBlocked, SWT.SHEET, part.getSite(), lockManager);
         blockedTable.setLayoutData(new GridData(GridData.FILL_BOTH));
@@ -126,7 +139,7 @@ public class LockManagerViewer {
 
         blockingLabel = new Label(cBlocking, SWT.NULL);
         blockingLabel.setLayoutData(new GridData(GridData.FILL_HORIZONTAL));
-        blockingLabel.setFont(boldFont);
+        blockingLabel.setFont(BaseThemeSettings.instance.baseFontBold);
 
         blockingTable = new LockTableDetail(cBlocking, SWT.SHEET, part.getSite(), lockManager);
         blockingTable.setLayoutData(new GridData(GridData.FILL_BOTH));
@@ -134,28 +147,40 @@ public class LockManagerViewer {
         gv = new LockGraphicalView(this);
         gv.createPartControl(sashMain);
 
-        sashMain.setWeights(new int[]{3, 1});
-        sash.setWeights(new int[]{4, 1});
+        sashMain.setWeights(3, 1);
+        sash.setWeights(4, 1);
 
     }
 
-    protected void onLockSelect(DBAServerLock lock) {
+    protected void onLockSelect(@Nullable DBAServerLock lock) {
         curLock = lock;
+        selectedLockId = lock == null ? null : lock.getId();
         refreshGraph(curLock);
+        if (lock == null) {
+            blockedLabel.setText("");
+            blockingLabel.setText("");
+            blockedTable.clearDetails();
+            blockingTable.clearDetails();
+        }
     }
 
-    public void setTableLockSelect(DBAServerLock lock) {
+    public void setTableLockSelect(@Nullable DBAServerLock lock) {
         ColumnViewer itemsViewer = lockTable.getItemsViewer();
         itemsViewer.getControl().setRedraw(false);
         try {
-            itemsViewer.setSelection(new StructuredSelection(lock), true);
+            itemsViewer.setSelection(lock == null ? StructuredSelection.EMPTY : new StructuredSelection(lock), true);
         } finally {
             itemsViewer.getControl().setRedraw(true);
         }
-        curLock = lock;
+        if (curLock != lock) {
+            onLockSelect(lock);
+        }
     }
 
-    protected void contributeToToolbar(DBAServerLockManager<DBAServerLock, DBAServerLockItem> sessionManager, IContributionManager contributionManager) {
+    protected void contributeToToolbar(
+        @NotNull DBAServerLockManager<DBAServerLock, DBAServerLockItem> sessionManager,
+        @NotNull IContributionManager contributionManager
+    ) {
 
     }
 
@@ -172,13 +197,16 @@ public class LockManagerViewer {
         gv.drawGraf(selected);
     }
 
-    public void refreshLocks(DBAServerLock selected) {
-        lockTable.loadData(false);
-        gv.drawGraf(selected);
-        refreshControl.scheduleAutoRefresh(false);
+    public void refreshLocks(@Nullable DBAServerLock selected) {
+        if (lockTable.getControl().isDisposed() || lockTable.isLoading()) {
+            return;
+        }
+        DBAServerLock selection = selected == null ? curLock : selected;
+        selectedLockId = selection == null ? null : selection.getId();
+        lockTable.loadData();
     }
 
-    protected void refreshDetail(Map<String, Object> options) {
+    protected void refreshDetail(@NotNull Map<String, Object> options) {
         StringBuilder sb = new StringBuilder("Wait - ");
         if (curLock != null) {
             sb.append(curLock.getTitle());
@@ -186,12 +214,14 @@ public class LockManagerViewer {
         blockedLabel.setText(sb.toString());
         blockedTable.getOptions().putAll(options);
         blockedTable.getOptions().put(LockGraphManager.keyType, LockGraphManager.typeWait);
-        blockedTable.loadData(false);
+        blockedTable.loadData();
         sb.setLength(0);
         if (curLock != null && curLock.getHoldBy() != null) {
             sb.append("Hold - ");
             sb.append(curLock.getHoldBy().getTitle());
             blockingLabel.setText(sb.toString());
+        } else {
+            blockingLabel.setText("");
         }
         blockingTable.getOptions().putAll(options);
         blockingTable.getOptions().put(LockGraphManager.keyType, LockGraphManager.typeHold);
@@ -200,11 +230,12 @@ public class LockManagerViewer {
     }
 
     public void alterSession() {
-        if (UIUtils.confirmAction(
-                "Terminate",
-                NLS.bind("Terminate session?", "Terminate"))) {
+        DBAServerLock selectedLock = curLock;
+        if (selectedLock != null && UIUtils.confirmAction(
+                LocksUIMessages.session_terminate_confirm_title,
+                LocksUIMessages.session_terminate_confirm_message)) {
 
-            lockTable.createAlterService(curLock, null).schedule();
+            lockTable.createAlterService(selectedLock, null).schedule();
         }
     }
 
@@ -214,7 +245,7 @@ public class LockManagerViewer {
 
     private class LockListControl extends LockTable {
 
-        private Class<DBAServerLock> locksType;
+        private final Class<DBAServerLock> locksType;
 
         LockListControl(SashForm sash, IWorkbenchSite site, DBAServerLockManager<DBAServerLock, DBAServerLockItem> lockManager, Class<DBAServerLock> locksType) {
             super(sash, SWT.SHEET, site, lockManager);
@@ -225,6 +256,23 @@ public class LockManagerViewer {
         @Override
         protected Class<?>[] getListBaseTypes(Collection<DBAServerLock> items) {
             return new Class[] { locksType };
+        }
+
+        @Override
+        protected void setListData(@Nullable Collection<DBAServerLock> items, boolean append, boolean forUpdate) {
+            if (getControl().isDisposed()) {
+                return;
+            }
+            Object selectionId = selectedLockId;
+            super.setListData(items, append, forUpdate);
+            if (items != null) {
+                DBAServerLock selected = items.stream()
+                    .filter(lock -> lock.getId().equals(selectionId))
+                    .findFirst()
+                    .orElse(null);
+                setTableLockSelect(selected);
+            }
+            refreshControl.scheduleAutoRefresh(items == null);
         }
 
         @Override

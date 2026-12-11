@@ -16,6 +16,8 @@
  */
 package org.jkiss.dbeaver.tools.transfer.database;
 
+import org.apache.commons.jexl3.JexlScript;
+import org.eclipse.osgi.util.NLS;
 import org.jkiss.code.NotNull;
 import org.jkiss.code.Nullable;
 import org.jkiss.dbeaver.DBException;
@@ -50,13 +52,18 @@ import org.jkiss.dbeaver.tools.transfer.*;
 import org.jkiss.dbeaver.tools.transfer.internal.DTMessages;
 import org.jkiss.dbeaver.tools.transfer.registry.DataTransferEventProcessorDescriptor;
 import org.jkiss.dbeaver.tools.transfer.registry.DataTransferRegistry;
+import org.jkiss.dbeaver.tools.transfer.transformers.DataTransferTransformerExpression;
 import org.jkiss.utils.CommonUtils;
 
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Stream transfer consumer
@@ -72,10 +79,12 @@ public class DatabaseTransferConsumer implements IDataTransferConsumer<DatabaseC
     private DatabaseConsumerSettings settings;
     private DatabaseMappingContainer containerMapping;
     private ColumnMapping[] columnMappings;
+    private final Set<String> expressionColumns = new HashSet<>();
     private DBDAttributeBinding[] sourceBindings;
     private DBCExecutionContext targetContext;
     private DBCSession targetSession;
     private DBSDataManipulator.ExecuteBatch executeBatch;
+    private boolean useDirectTarget;
     private DBSDataBulkLoader.BulkLoadManager bulkLoadManager;
     private long rowsExported = 0;
     private boolean ignoreErrors = false;
@@ -108,7 +117,7 @@ public class DatabaseTransferConsumer implements IDataTransferConsumer<DatabaseC
         public IDataTransferAttributeTransformer valueTransformer;
         public Map<String, Object> valueTransformerProperties;
 
-        private ColumnMapping(DBDAttributeBinding sourceAttr) {
+        ColumnMapping(DBDAttributeBinding sourceAttr) {
             this.sourceAttr = sourceAttr;
         }
 
@@ -182,6 +191,7 @@ public class DatabaseTransferConsumer implements IDataTransferConsumer<DatabaseC
             throw new DBCException("Internal error: consumer mappings not set");
         }
 
+        containerMapping.validateColumnRules(session.getProgressMonitor());
         AbstractExecutionSource executionSource = new AbstractExecutionSource(containerMapping.getSource(), targetContext, this);
 
         DBSDataManipulator targetObject = getTargetObject();
@@ -205,6 +215,7 @@ public class DatabaseTransferConsumer implements IDataTransferConsumer<DatabaseC
             rsAttributes = DTUtils.makeLeafAttributeBindings(session, sourceObject, resultSet);
         }
         columnMappings = new ColumnMapping[rsAttributes.length];
+        expressionColumns.clear();
         sourceBindings = rsAttributes;
         targetAttributes = new ArrayList<>(columnMappings.length);
         for (int i = 0; i < rsAttributes.length; i++) {
@@ -255,6 +266,19 @@ public class DatabaseTransferConsumer implements IDataTransferConsumer<DatabaseC
                 try {
                     columnMapping.valueTransformer = columnMapping.targetAttr.getTransformer().createTransformer();
                     columnMapping.valueTransformerProperties = columnMapping.targetAttr.getTransformerProperties();
+                    if (columnMapping.valueTransformer instanceof DataTransferTransformerExpression expression) {
+                        // Parsed JEXL expressions also implement JexlScript, which exposes their variable paths.
+                        JexlScript script = (JexlScript) expression.getJexlExpression(columnMapping.valueTransformerProperties);
+                        for (List<String> variable : script.getVariables()) {
+                            for (int end = 1; end <= variable.size(); end++) {
+                                String name = String.join(".", variable.subList(0, end));
+                                if (DBUtils.findObject(rsAttributes, name) != null) {
+                                    expressionColumns.add(name);
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 } catch (DBException e) {
                     throw new DBCException("Can't create attribute transformer", e);
                 }
@@ -313,6 +337,47 @@ public class DatabaseTransferConsumer implements IDataTransferConsumer<DatabaseC
         }
     }
 
+    /**
+     * Transformers read other column values by source attribute position, but row values are ordered by target columns,
+     * which don't include skipped source columns. Their separately fetched values remain available to expressions.
+     */
+    @NotNull
+    static Object[] makeSourceRow(
+        @NotNull DBDAttributeBinding[] sourceAttributes,
+        @NotNull ColumnMapping[] columnMappings,
+        @NotNull Object[] rowValues,
+        @Nullable Object[] skippedValues
+    ) {
+        int rowSize = 0;
+        for (DBDAttributeBinding attr : sourceAttributes) {
+            rowSize = Math.max(rowSize, attr.getOrdinalPosition() + 1);
+        }
+        Object[] sourceRow = new Object[rowSize];
+        for (int i = 0; i < sourceAttributes.length; i++) {
+            DBDAttributeBinding attribute = sourceAttributes[i];
+            if (skippedValues != null && columnMappings[i] == null && !attribute.isPseudoAttribute() && !attribute.isCustom()) {
+                sourceRow[attribute.getOrdinalPosition()] = skippedValues[i];
+            }
+        }
+        for (ColumnMapping column : columnMappings) {
+            if (column != null && column.targetIndex >= 0) {
+                sourceRow[column.sourceAttr.getOrdinalPosition()] = rowValues[column.targetIndex];
+            }
+        }
+        return sourceRow;
+    }
+
+    static void releaseSkippedSourceValues(@NotNull Object[] skippedValues, @NotNull Object[] rowValues) {
+        // A transformer may return a skipped value into the target row, transferring ownership to the batch.
+        Set<Object> retainedValues = Collections.newSetFromMap(new IdentityHashMap<>());
+        Collections.addAll(retainedValues, rowValues);
+        for (Object value : skippedValues) {
+            if (retainedValues.add(value)) {
+                DBUtils.releaseValue(value);
+            }
+        }
+    }
+
     private boolean isSkipColumn(DBDAttributeBinding attr) {
         return attr.isPseudoAttribute() ||
             (!settings.isTransferAutoGeneratedColumns() && attr.isAutoGenerated()) ||
@@ -321,6 +386,10 @@ public class DatabaseTransferConsumer implements IDataTransferConsumer<DatabaseC
 
     @Override
     public void fetchRow(@NotNull DBCSession session, @NotNull DBCResultSet resultSet) throws DBCException {
+        if (isTransferCanceled(session)) {
+            return;
+        }
+
         final Object document;
 
         if (session.getDataSource().getInfo().isDynamicMetadata()) {
@@ -331,66 +400,90 @@ public class DatabaseTransferConsumer implements IDataTransferConsumer<DatabaseC
         }
 
         Object[] rowValues = new Object[targetAttributes.size()];
-        for (int i = 0; i < columnMappings.length; i++) {
-            ColumnMapping column = columnMappings[i];
-            if (column == null || column.targetIndex < 0) {
-                continue;
-            }
-            Object attrValue;
-            if (column.sourceValueHandler != null) {
-                if (column.sourceAttr instanceof DBDAttributeBindingCustom) {
-                    attrValue = DBUtils.getAttributeValue(column.sourceAttr, sourceBindings, rowValues);
+        Object[] skippedValues = document == null && !expressionColumns.isEmpty() ? new Object[rsAttributes.length] : null;
+        boolean rowAdded = false;
+        try {
+            for (int i = 0; i < columnMappings.length; i++) {
+                ColumnMapping column = columnMappings[i];
+                if (column == null || column.targetIndex < 0) {
+                    DBDAttributeBinding attribute = rsAttributes[i];
+                    if (skippedValues != null && expressionColumns.contains(attribute.getName())
+                        && !attribute.isPseudoAttribute() && !attribute.isCustom()) {
+                        // Read skipped values in source order alongside the mapped columns.
+                        skippedValues[i] = attribute.getValueHandler().fetchValueObject(
+                            session, resultSet, attribute, attribute.getOrdinalPosition());
+                    }
+                    continue;
+                }
+                Object attrValue;
+                if (column.sourceValueHandler != null) {
+                    if (column.sourceAttr instanceof DBDAttributeBindingCustom) {
+                        attrValue = DBUtils.getAttributeValue(column.sourceAttr, sourceBindings, rowValues);
+                    } else {
+                        attrValue = column.sourceValueHandler.fetchValueObject(
+                            session,
+                            resultSet,
+                            column.sourceAttr,
+                            column.sourceAttr.getOrdinalPosition());
+                    }
                 } else {
-                    attrValue = column.sourceValueHandler.fetchValueObject(
-                        session,
-                        resultSet,
-                        column.sourceAttr,
-                        column.sourceAttr.getOrdinalPosition());
+                    // No value handler - get raw value
+                    attrValue = resultSet.getAttributeValue(i);
                 }
-            } else {
-                // No value handler - get raw value
-                attrValue = resultSet.getAttributeValue(i);
-            }
 
-            if (containerMapping != null && containerMapping.getTarget() instanceof DBSDocumentContainer) {
-                rowValues[column.targetIndex] = attrValue;
-            } else {
-                DatabaseMappingAttribute targetAttr = column.targetAttr;
-                rowValues[column.targetIndex] = column.targetValueHandler.getValueFromObject(
-                    targetSession,
-                    targetAttr.getTarget() == null ? targetAttr.getSource() : targetAttr.getTarget(),
-                    attrValue,
-                    false, false);
-            }
-        }
-
-        // Transform value
-        for (ColumnMapping column : columnMappings) {
-            if (column == null || column.targetIndex < 0) {
-                continue;
-            }
-            if (column.valueTransformer != null) {
-                Object attrValue = rowValues[column.targetIndex];
-                try {
-                    rowValues[column.targetIndex] = column.valueTransformer.transformAttribute(
-                        session,
-                        rsAttributes,
-                        document != null ? new Object[]{document} : rowValues,
-                        column.sourceAttr,
-                        document != null ? document : attrValue,
-                        column.valueTransformerProperties);
-                } catch (DBException e) {
-                    throw new DBCException(
-                        "Error transforming attribute '" + column.sourceAttr.getName() +
-                            "' value with transformer '" + column.targetAttr.getTransformer().getName() + "'", e);
+                if (containerMapping != null && containerMapping.getTarget() instanceof DBSDocumentContainer) {
+                    rowValues[column.targetIndex] = attrValue;
+                } else {
+                    DatabaseMappingAttribute targetAttr = column.targetAttr;
+                    rowValues[column.targetIndex] = column.targetValueHandler.getValueFromObject(
+                        targetSession,
+                        targetAttr.getTarget() == null ? targetAttr.getSource() : targetAttr.getTarget(),
+                        attrValue,
+                        false, false);
                 }
             }
-        }
 
-        if (bulkLoadManager != null) {
-            bulkLoadManager.addRow(targetSession, rowValues);
-        } else {
-            executeBatch.add(rowValues);
+            // Transform value
+            Object[] sourceRow = null;
+            for (ColumnMapping column : columnMappings) {
+                if (column == null || column.targetIndex < 0) {
+                    continue;
+                }
+                if (column.valueTransformer != null) {
+                    if (document == null && sourceRow == null) {
+                        sourceRow = makeSourceRow(rsAttributes, columnMappings, rowValues, skippedValues);
+                    }
+                    Object attrValue = rowValues[column.targetIndex];
+                    try {
+                        Object value = column.valueTransformer.transformAttribute(
+                            session,
+                            rsAttributes,
+                            document != null ? new Object[]{document} : sourceRow,
+                            column.sourceAttr,
+                            document != null ? document : attrValue,
+                            column.valueTransformerProperties);
+                        rowValues[column.targetIndex] = value;
+                        if (sourceRow != null) {
+                            // Next transformers see the transformed value
+                            sourceRow[column.sourceAttr.getOrdinalPosition()] = value;
+                        }
+                    } catch (DBException e) {
+                        throw new DBCException(
+                            "Error transforming attribute '" + column.sourceAttr.getName() +
+                                "' value with transformer '" + column.targetAttr.getTransformer().getName() + "'", e);
+                    }
+                }
+            }
+            if (bulkLoadManager != null) {
+                bulkLoadManager.addRow(targetSession, rowValues);
+            } else {
+                executeBatch.add(rowValues);
+            }
+            rowAdded = true;
+        } finally {
+            if (skippedValues != null) {
+                releaseSkippedSourceValues(skippedValues, rowAdded ? rowValues : new Object[0]);
+            }
         }
 
         rowsExported++;
@@ -401,7 +494,7 @@ public class DatabaseTransferConsumer implements IDataTransferConsumer<DatabaseC
     }
 
     private void insertBatch(boolean force) throws DBCException {
-        if (isPreview) {
+        if (isPreview || targetSession.getProgressMonitor().isCanceled()) {
             return;
         }
         boolean ignoreDuplicateRowsErrors = settings.isIgnoreDuplicateRows();
@@ -501,11 +594,12 @@ public class DatabaseTransferConsumer implements IDataTransferConsumer<DatabaseC
 
     @Override
     public void fetchEnd(@NotNull DBCSession session, @NotNull DBCResultSet resultSet) throws DBCException {
+        boolean canceled = isTransferCanceled(session);
         try {
-            if (rowsExported > 0) {
+            if (!canceled && rowsExported > 0) {
                 insertBatch(true);
             }
-            if (bulkLoadManager != null) {
+            if (!canceled && bulkLoadManager != null) {
                 bulkLoadManager.finishBulkLoad(targetSession);
             } else if (executeBatch != null) {
                 executeBatch.close();
@@ -513,7 +607,7 @@ public class DatabaseTransferConsumer implements IDataTransferConsumer<DatabaseC
             }
         } finally {
             DBSDataManipulator targetObject = getTargetObject();
-            if (!isPreview && targetObject instanceof DBSDataManipulatorExt) {
+            if (!canceled && !isPreview && targetObject instanceof DBSDataManipulatorExt) {
                 ((DBSDataManipulatorExt) targetObject).afterDataChange(
                     targetSession,
                     DBSManipulationType.INSERT,
@@ -521,6 +615,11 @@ public class DatabaseTransferConsumer implements IDataTransferConsumer<DatabaseC
                     new AbstractExecutionSource(getSourceObject(), targetContext, this));
             }
         }
+    }
+
+    private boolean isTransferCanceled(@NotNull DBCSession session) {
+        return session.getProgressMonitor().isCanceled() ||
+            (targetSession != null && targetSession.getProgressMonitor().isCanceled());
     }
 
     @Override
@@ -635,6 +734,9 @@ public class DatabaseTransferConsumer implements IDataTransferConsumer<DatabaseC
         monitor.beginTask("Create necessary database objects", 1);
         try {
             DBSObject dbObject = checkTargetContainer(monitor);
+            if (containerMapping != null) {
+                containerMapping.validateColumnRules(monitor);
+            }
 
             if (!isPreview && containerMapping != null) {
                 DBSObjectContainer container = settings.getContainer();
@@ -663,6 +765,7 @@ public class DatabaseTransferConsumer implements IDataTransferConsumer<DatabaseC
                 var contextDefaults = session.getExecutionContext().getContextDefaults();
                 if (contextDefaults != null && contextDefaults.supportsCatalogChange() && contextDefaults.getDefaultCatalog() != catalog) {
                     oldCatalog = contextDefaults.getDefaultCatalog();
+                    oldSchema = contextDefaults.getDefaultSchema();
                     try {
                         contextDefaults.setDefaultCatalog(monitor, catalog, (DBSSchema) dbObject);
                     } catch (DBCException e) {
@@ -695,7 +798,18 @@ public class DatabaseTransferConsumer implements IDataTransferConsumer<DatabaseC
         }
         if (session.getDataSource().getInfo().isDynamicMetadata()) {
             if (containerMapping.hasNewTargetObject()) {
-                DatabaseTransferUtils.createTargetDynamicTable(session.getProgressMonitor(), session.getExecutionContext(), schema, containerMapping, containerMapping.getTarget() != null);
+                DBSDataManipulator target = DatabaseTransferUtils.createTargetDynamicTable(
+                    session.getProgressMonitor(),
+                    session.getExecutionContext(),
+                    schema,
+                    containerMapping,
+                    containerMapping.getTarget() != null
+                );
+                if (target != null) {
+                    DatabaseTransferUtils.setMappingTarget(containerMapping, target);
+                    useDirectTarget = true;
+                    return false;
+                }
             }
             return true;
         } else {
@@ -704,27 +818,41 @@ public class DatabaseTransferConsumer implements IDataTransferConsumer<DatabaseC
                 session.getExecutionContext(),
                 schema,
                 containerMapping,
-                containerMapping.getChangedPropertiesMap());
-            try {
-                DatabaseTransferUtils.executeDDL(session, actions);
-            } catch (DBCException e) {
-                throw new DBCException(
-                    "Can't create or update target table:\n" +
-                        SQLUtils.generateScript(session.getDataSource(), actions, false), e);
-            }
+                containerMapping.getChangedPropertiesMap(),
+                settings);
+            executeDDLWithScript(session, actions, DTMessages.database_transfer_target_table_error_title);
             return actions.length > 0;
         }
     }
 
-    @Override
-    public void finishTransfer(@NotNull DBRProgressMonitor monitor, boolean last) {
-        finishTransfer(monitor, null, last);
+    private void executeDDLWithScript(
+        @NotNull DBCSession session, @NotNull DBEPersistAction[] actions, @NotNull String messagePrefix) throws DBCException {
+        try {
+            DatabaseTransferUtils.executeDDL(session, actions);
+        } catch (DBException e) {
+            throw new DBCException(messagePrefix + "\n" + SQLUtils.generateScript(session.getDataSource(), actions, false), e);
+        }
     }
 
     @Override
     public void finishTransfer(@NotNull DBRProgressMonitor monitor, @Nullable Throwable error, @Nullable DBTTask task, boolean last) {
         boolean headlessMode = DBWorkbench.getPlatform().getApplication().isHeadlessMode();
         if (last && error == null) {
+            try {
+                if (settings.hasPostTransferActions()
+                    && settings.executePostTransferActions(monitor, checkTargetContainer(monitor))
+                    && settings.getContainer() != null) {
+                    DatabaseTransferUtils.refreshDatabaseModel(monitor, settings, containerMapping);
+                }
+            } catch (Exception e) {
+                log.error("Error executing post-transfer actions", e);
+                if (!headlessMode) {
+                    DBWorkbench.getPlatformUI().showError(
+                        DTMessages.database_transfer_post_actions_error_title,
+                        DTMessages.database_transfer_post_actions_error_message,
+                        e);
+                }
+            }
             // Refresh navigator
             monitor.subTask("Refresh final database model");
             try {
@@ -750,7 +878,9 @@ public class DatabaseTransferConsumer implements IDataTransferConsumer<DatabaseC
             try {
                 // Mappings can be outdated so is the target object.
                 // This may happen when several database consumers point to the same container node
-                DatabaseTransferUtils.refreshDatabaseMappings(monitor, settings, containerMapping, true);
+                if (!useDirectTarget) {
+                    DatabaseTransferUtils.refreshDatabaseMappings(monitor, settings, containerMapping, true);
+                }
             } catch (Exception e) {
                 log.error("Error refreshing database model", e);
             }
@@ -796,7 +926,12 @@ public class DatabaseTransferConsumer implements IDataTransferConsumer<DatabaseC
                         processor.processError(monitor, error, this, task, entry.getValue());
                     }
                 } catch (DBException e) {
-                    DBWorkbench.getPlatformUI().showError("Transfer event processor", "Error executing data transfer event processor '" + entry.getKey() + "'", e);
+                    DBWorkbench.getPlatformUI()
+                        .showError(
+                            DTMessages.data_transfer_event_processor_error_title,
+                            NLS.bind(DTMessages.data_transfer_event_processor_error_message, descriptor.getLabel()),
+                            e
+                        );
                 }
             }
         }

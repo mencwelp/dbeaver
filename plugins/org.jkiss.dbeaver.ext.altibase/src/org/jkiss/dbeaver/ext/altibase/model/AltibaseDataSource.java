@@ -1,6 +1,6 @@
 /*
  * DBeaver - Universal Database Manager
- * Copyright (C) 2010-2025 DBeaver Corp and others
+ * Copyright (C) 2010-2026 DBeaver Corp and others
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -22,6 +22,7 @@ import org.jkiss.dbeaver.DBDatabaseException;
 import org.jkiss.dbeaver.DBException;
 import org.jkiss.dbeaver.Log;
 import org.jkiss.dbeaver.ext.altibase.AltibaseConstants;
+import org.jkiss.dbeaver.ext.altibase.internal.AltibaseMessages;
 import org.jkiss.dbeaver.ext.altibase.model.plan.AltibaseQueryPlanner;
 import org.jkiss.dbeaver.ext.altibase.model.session.AltibaseServerSessionManager;
 import org.jkiss.dbeaver.ext.generic.GenericConstants;
@@ -83,6 +84,8 @@ public class AltibaseDataSource extends GenericDataSource implements DBPObjectSt
     private String dbName;
     String queryGetActiveDB;
 
+    private int lobCacheThreshold;
+
     public AltibaseDataSource(DBRProgressMonitor monitor, DBPDataSourceContainer container, AltibaseMetaModel metaModel)
             throws DBException {
         super(monitor, container, metaModel, new AltibaseSQLDialect());
@@ -97,6 +100,7 @@ public class AltibaseDataSource extends GenericDataSource implements DBPObjectSt
     @Override
     public void initialize(@NotNull DBRProgressMonitor monitor) throws DBException {
         super.initialize(monitor);
+        loadLobThreshold(monitor);
 
         // PublicSchema is for global objects such as public synonym.
         publicSchema = new GenericSchema(this, null, AltibaseConstants.USER_PUBLIC);
@@ -105,9 +109,10 @@ public class AltibaseDataSource extends GenericDataSource implements DBPObjectSt
 
     @Override
     protected void initializeContextState(
-            @NotNull DBRProgressMonitor monitor, 
-            @NotNull JDBCExecutionContext context, 
-            JDBCExecutionContext initFrom) throws DBException {
+        @NotNull DBRProgressMonitor monitor,
+        @NotNull JDBCExecutionContext context,
+        @Nullable JDBCExecutionContext initFrom
+    ) throws DBException {
 
         super.initializeContextState(monitor, context, initFrom);
 
@@ -223,10 +228,10 @@ public class AltibaseDataSource extends GenericDataSource implements DBPObjectSt
     private boolean checkForPasswordWillExpireWarning(@NotNull SQLWarning warning) {
         if ((warning != null) && (warning.getErrorCode() == AltibaseConstants.EC_PASSWORD_WILL_EXPIRE)) {
             DBWorkbench.getPlatformUI().showWarningMessageBox(
-                    AltibaseConstants.SQL_WARNING_TITILE,
+                    AltibaseMessages.sql_warning_title,
                     warning.getMessage() + 
                     AltibaseConstants.NEW_LINE + 
-                    AltibaseConstants.PASSWORD_WILL_EXPIRE_WARN_DESCRIPTION);
+                    AltibaseMessages.password_expire_warning);
 
             return true;
         }
@@ -814,5 +819,35 @@ public class AltibaseDataSource extends GenericDataSource implements DBPObjectSt
                 callBackMsg.delete(0, callBackMsg.length());
             }
         }
+    }
+
+    ///////////////////////////////////////////////
+    // Server Property: LOB_CACHE_THRESHOLD
+    private void loadLobThreshold(@NotNull DBRProgressMonitor monitor) {
+        try (JDBCSession session = DBUtils.openMetaSession(monitor, this, "Load LOB Threshold")) {
+            try (JDBCPreparedStatement dbStat = session.prepareStatement(
+                    "SELECT VALUE1 FROM V$PROPERTY WHERE NAME = 'LOB_CACHE_THRESHOLD'")) {
+                try (JDBCResultSet dbResult = dbStat.executeQuery()) {
+                    if (dbResult.next()) {
+                        this.lobCacheThreshold = dbResult.getInt(1);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            log.warn("Could not load LOB_CACHE_THRESHOLD, using default.", e);
+            this.lobCacheThreshold = AltibaseConstants.PROP_LOB_CACHE_THRESHOLD_DEFAULT;
+        }
+    }
+
+    /**
+     * Returns the safe character length threshold for LOB value handler.
+     *
+     * LOB_CACHE_THRESHOLD is defined in bytes. Although Java String uses UTF-16 internally,
+     * character data is often handled or stored in UTF-8 where a character may take up to
+     * 3 bytes (or more). To avoid underestimation, the value is conservatively divided by 3
+     * to approximate a safe character-based threshold.
+     */
+    public long getLobCacheThreshold4Char() {
+        return (lobCacheThreshold / 3);
     }
 }

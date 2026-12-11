@@ -19,8 +19,7 @@ package org.jkiss.dbeaver.model.ai;
 import org.jkiss.code.NotNull;
 import org.jkiss.code.Nullable;
 import org.jkiss.dbeaver.model.DBPDataSourceContainer;
-import org.jkiss.dbeaver.model.ai.registry.AIEngineDescriptor;
-import org.jkiss.dbeaver.model.ai.utils.AIUtils;
+import org.jkiss.dbeaver.model.ai.registry.AISettingsManager;
 import org.jkiss.dbeaver.model.runtime.features.DBRFeature;
 
 import java.util.LinkedHashMap;
@@ -31,27 +30,26 @@ import java.util.Map;
  */
 public interface AIBaseFeatures {
 
-    DBRFeature CATEGORY_SQL_AI = DBRFeature.createCategory("SQL AI", "SQL AI features");
-    DBRFeature SQL_AI_COMMAND = DBRFeature.createFeature(CATEGORY_SQL_AI, "Generate AI SQL by @ai command");
+    DBRFeature SQL_AI_COMMAND = new DBRFeature("SQL_AI_COMMAND");
 
     String PARAM_ENGINE = "engine";
     String PARAM_DRIVER = "driver";
     String FUNCTION_NAME = "functionName";
     String PROMPT_TYPE = "promptType";
 
-    DBRFeature CATEGORY_AI_CALLS = DBRFeature.createCategory("AI Calls", "AI Chat features");
-
-
-    DBRFeature AI_CHAT_FUNCTION_CALL = DBRFeature.createFeature(CATEGORY_AI_CALLS, "AI Chat function call");
+    DBRFeature AI_CHAT_FUNCTION_CALL = new DBRFeature("AI_CHAT_FUNCTION_CALL");
+    DBRFeature MCP_SERVER = new DBRFeature("MCP_SERVER");
 
     @NotNull
     static Map<String, Object> buildFeatureParameters(
         @Nullable DBPDataSourceContainer container,
         @NotNull Map<String, Object> additionalInfo
     ) {
-        AIEngineDescriptor activeEngineDescriptor = AIUtils.getActiveEngineDescriptor();
+        AIConfigurationProfile profile = AISettingsManager.getInstance().getSettings().getDefaultConfigurationOrNull();
+        String engineId = profile == null ? "" : profile.getEngineId();
+
         Map<String, Object> featureInfoMap = new LinkedHashMap<>(Map.of(
-            PARAM_ENGINE, activeEngineDescriptor == null ? "" : activeEngineDescriptor.getId()
+            PARAM_ENGINE, engineId
         ));
         if (container != null) {
             featureInfoMap.put(PARAM_DRIVER, container.getDriver().getPreconfiguredId());

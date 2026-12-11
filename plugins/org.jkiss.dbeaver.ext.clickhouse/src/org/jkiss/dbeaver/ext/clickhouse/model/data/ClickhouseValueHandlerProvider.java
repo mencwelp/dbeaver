@@ -18,6 +18,7 @@ package org.jkiss.dbeaver.ext.clickhouse.model.data;
 
 import org.jkiss.code.NotNull;
 import org.jkiss.dbeaver.ext.clickhouse.ClickhouseConstants;
+import org.jkiss.dbeaver.ext.clickhouse.ClickhouseTypeParser;
 import org.jkiss.dbeaver.model.DBPDataKind;
 import org.jkiss.dbeaver.model.DBPDataSource;
 import org.jkiss.dbeaver.model.data.DBDFormatSettings;
@@ -38,7 +39,9 @@ public class ClickhouseValueHandlerProvider implements DBDValueHandlerProvider {
     ) {
         String lowerTypeName = type.getTypeName().toLowerCase(Locale.ENGLISH);
         DBPDataKind dataKind = type.getDataKind();
-        if ("enum8".equals(lowerTypeName) || "enum16".equals(lowerTypeName)) {
+        if (ClickhouseTypeParser.isScalarJsonType(type.getTypeName())) {
+            return ClickhouseJSONValueHandler.INSTANCE;
+        } else if ("enum8".equals(lowerTypeName) || "enum16".equals(lowerTypeName)) {
             return ClickhouseEnumValueHandler.INSTANCE;
         } else if (ClickhouseGeometryValueHandler.isGeometryType(lowerTypeName)) {
             return ClickhouseGeometryValueHandler.INSTANCE;

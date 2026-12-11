@@ -73,17 +73,10 @@ public abstract class LightGrid extends Canvas {
     private static final int MIN_ROW_HEADER_WIDTH = 40;
     private static final int MAX_ROW_HEADER_WIDTH = 400;
 
-
     /**
      * The minimum width of a column header.
      */
     private static final int MIN_COLUMN_HEADER_WIDTH = 32;
-
-    /**
-     * Threshold for the selection border used for drag n drop
-     * in mode.
-     */
-    private static final int SELECTION_DRAG_BORDER_THRESHOLD = 2;
 
     public enum EventSource {
         MOUSE,
@@ -156,8 +149,8 @@ public abstract class LightGrid extends Canvas {
 
         @Override
         public boolean equals(Object obj) {
-            return obj instanceof RowLocation &&
-                Arrays.equals(this.location, ((RowLocation)obj).location);
+            return obj instanceof RowLocation rowLocation &&
+                Arrays.equals(this.location, rowLocation.location);
         }
 
         @Override
@@ -183,7 +176,7 @@ public abstract class LightGrid extends Canvas {
      * OS's paint event merging to assure that we don't perform this expensive
      * operation when unnecessary.
      */
-    private boolean scrollValuesObsolete = false;
+    private boolean scrollValuesObsolete;
 
     /**
      * Reference to the item in focus.
@@ -205,7 +198,7 @@ public abstract class LightGrid extends Canvas {
     private boolean cellRowSelectedOnLastMouseDown;
     private boolean cellColumnSelectedOnLastMouseDown;
 
-    private boolean headerColumnDragStarted, rowHeaderDragStarted;
+    private boolean headerColumnDragStarted, rowHeaderDragStarted, cellSelectionDragStarted;
 
     private GridColumn shiftSelectionAnchorColumn;
 
@@ -251,6 +244,7 @@ public abstract class LightGrid extends Canvas {
      * Width of each row header.
      */
     private int rowHeaderWidth = 0;
+    private boolean rowHeaderOnRight;
 
     /**
      * Height of each column header.
@@ -332,7 +326,7 @@ public abstract class LightGrid extends Canvas {
     private Color backgroundColor;
     private Color foregroundColor;
     @NotNull
-    private Cursor sortCursor;
+    private final Cursor sortCursor;
 
     private final CustomToolTipHandler toolTipHandler;
 
@@ -432,9 +426,14 @@ public abstract class LightGrid extends Canvas {
      * @see SWT#SINGLE
      * @see SWT#MULTI
      */
-    public LightGrid(Composite parent, int style)
+    public LightGrid(@NotNull Composite parent, int style)
     {
-        super(parent, checkStyle(style));
+        this(parent, style, null);
+    }
+
+    protected LightGrid(@NotNull Composite parent, int style, @Nullable Slider verticalSlider)
+    {
+        super(parent, checkStyle(verticalSlider == null ? style : style & ~SWT.V_SCROLL));
 
         GC sizingGC = new GC(this);
         fontMetrics = sizingGC.getFontMetrics();
@@ -459,7 +458,11 @@ public abstract class LightGrid extends Canvas {
             selectionType = SWT.MULTI;
         }
 
-        if (getVerticalBar() != null) {
+        if (verticalSlider != null) {
+            vScroll = new SliderScrollBar(verticalSlider);
+            verticalSlider.setVisible(false);
+            verticalSlider.addListener(SWT.MouseVerticalWheel, this::onMouseVerticalWheel);
+        } else if (getVerticalBar() != null) {
             getVerticalBar().setVisible(false);
             vScroll = new ScrollBarAdapter(getVerticalBar(), true);
         } else {
@@ -491,7 +494,7 @@ public abstract class LightGrid extends Canvas {
     @NotNull
     public abstract IGridLabelProvider getLabelProvider();
 
-    @Nullable
+    @NotNull
     public abstract IGridController getGridController();
 
     public GridCellRenderer getCellRenderer() {
@@ -504,8 +507,8 @@ public abstract class LightGrid extends Canvas {
 
     private void collectRowsFromElements(
         List<IGridRow> result,
-        Object[] elements)
-    {
+        Object[] elements
+    ) {
         int index = 0;
         for (int i = 0; i < elements.length; i++) {
             Object element = elements[i];
@@ -530,13 +533,23 @@ public abstract class LightGrid extends Canvas {
         }
 
         int childrenCount = rowState.getMaxLength();
-        Object[] children = getContentProvider().getChildren(parentRow);
-        if (children != null && children.length != childrenCount) {
+        IGridContentProvider provider = getContentProvider();
+        Object[] children = provider.getChildren(parentRow);
+        if (provider.isArrayRow(parentRow)) {
+            // Children come from one record, but only expanded columns determine the visual row count.
+            childrenCount = 0;
+            for (Map.Entry<IGridColumn, CellExpandState> entry : rowState.columns.entrySet()) {
+                if (entry.getValue().expanded) {
+                    childrenCount = Math.max(childrenCount, provider.getCollectionSize(entry.getKey(), parentRow));
+                }
+            }
+        } else if (children != null && children.length != childrenCount) {
             log.warn("Child elements doesn't match calculated count: " + children.length + "<>" + childrenCount + ". Skip the tail.");
             childrenCount = children.length;
         }
 
-        for (int i = 0; i < childrenCount; i++) {
+        int suppliedCount = children == null ? childrenCount : Math.min(childrenCount, children.length);
+        for (int i = 0; i < suppliedCount; i++) {
             // In multi-column grid children elements are null (e.g. array elements)
             // In this case use parent row element
             Object element = children == null ? parentRow.getElement() : children[i];
@@ -546,14 +559,17 @@ public abstract class LightGrid extends Canvas {
 
             position = collectNestedRows(result, nestedRow, position, level + 1);
         }
+        for (int i = suppliedCount; i < childrenCount; i++) {
+            // No child value exists in the current record; each column resolves this position from its own record.
+            result.add(new GridRowNested(parentRow, position++, i, level, null));
+        }
         return position;
     }
 
     /**
      * Refresh grid data
      */
-    public void refreshData(boolean refreshColumns, boolean keepState, boolean fitValue)
-    {
+    public void refreshData(boolean refreshColumns, boolean keepState, boolean fitValue) {
         GridPos savedFocus = keepState ? getFocusPos() : null;
         int savedHSB = keepState ? hScroll.getSelection() : -1;
         int savedVSB = keepState ? vScroll.getSelection() : -1;
@@ -582,7 +598,7 @@ public abstract class LightGrid extends Canvas {
         }
         IGridContentProvider contentProvider = getContentProvider();
 
-        Object[] columnElements = null;
+        Object[] columnElements;
         if (refreshColumns) {
             this.maxColumnDepth = 0;
 
@@ -634,16 +650,16 @@ public abstract class LightGrid extends Canvas {
 
             scrollValuesObsolete = true;
 
-            if (getColumnCount() == 1 && (fitValue || getGridController().isMaximizeSingleColumn())) {
+            recalculateSizes(true);
+            int availableWidth = getAvailableColumnsWidth();
+            if (getColumnCount() == 1 && !fitValue && getGridController().isMaximizeSingleColumn()) {
                 // Here we going to maximize single column to entire grid's width
                 // Sometimes (when new grid created and filled with data very fast our client area size is zero
                 // So let's add a workaround for it and use column's width in this case
-                recalculateSizes(true);
                 GridColumn column = getColumn(0);
                 int columnWidth = column.computeHeaderWidth(sizingGC);
-                int gridWidth = getCurrentOrLastClientArea().width - getRowHeaderWidth() - getHScrollSelectionInPixels() - getVerticalBar().getSize().x;
-                if (gridWidth > columnWidth) {
-                    columnWidth = gridWidth;
+                if (availableWidth > columnWidth) {
+                    columnWidth = availableWidth;
                 }
                 column.setWidth(columnWidth);
             } else {
@@ -654,12 +670,11 @@ public abstract class LightGrid extends Canvas {
                 }
                 if (!fitValue) {
                     // If grid width more than screen - lets narrow too long columns
-                    int clientWidth = getCurrentOrLastClientArea().width;
-                    if (totalWidth > clientWidth && clientWidth != 0) {
+                    if (totalWidth > availableWidth && availableWidth > 0) {
                         int normalWidth = 0;
                         List<GridColumn> fatColumns = new ArrayList<>();
                         for (GridColumn curColumn : columns) {
-                            int curColumnWidthPercent = (int)((curColumn.getWidth() / (double)  clientWidth) * 100);
+                            int curColumnWidthPercent = (int) ((curColumn.getWidth() / (double) availableWidth) * 100);
                             if (CommonUtils.isEmpty(curColumn.getChildren()) && curColumnWidthPercent > maxColumnDefWidth) {
                                 fatColumns.add(curColumn);
                             } else {
@@ -667,13 +682,18 @@ public abstract class LightGrid extends Canvas {
                             }
                         }
                         if (!fatColumns.isEmpty()) {
-                            // Narrow fat columns on decWidth
-                            int freeSpace = (clientWidth - normalWidth - getBorderWidth() - rowHeaderWidth - vScroll.getWidth())
-                                / fatColumns.size();
-                            int freeSpacePercent = (int) (((double) freeSpace / clientWidth) * 100);
-                            int newFatWidth = (freeSpacePercent > maxColumnDefWidth ? freeSpace : (int) ((double) maxColumnDefWidth / 100 * clientWidth));
-                            for (GridColumn curColumn : fatColumns) {
-                                curColumn.setWidth(newFatWidth);
+                            // Keep shorter columns at their content width and give the remaining space to longer ones.
+                            fatColumns.sort(Comparator.comparingInt(GridColumn::getWidth));
+                            int remainingWidth = availableWidth - normalWidth;
+                            int minAutoWidth = (int) ((double) maxColumnDefWidth / 100 * availableWidth);
+                            for (int i = 0; i < fatColumns.size(); i++) {
+                                GridColumn column = fatColumns.get(i);
+                                int columnWidth = Math.min(
+                                    column.getWidth(),
+                                    Math.max(minAutoWidth, remainingWidth / (fatColumns.size() - i))
+                                );
+                                column.setWidth(columnWidth, false);
+                                remainingWidth -= columnWidth;
                             }
                         }
                     }
@@ -681,13 +701,12 @@ public abstract class LightGrid extends Canvas {
             }
 
             if (oldWidths != null) {
-                // Restore widths
-                if (oldWidths.size() == columns.size()) {
-                    for (GridColumn column : columns) {
-                        Integer newWidth = oldWidths.get(column.getElement());
-                        if (newWidth != null) {
-                            column.setWidth(newWidth);
-                        }
+                // We restore widths per column since the total number of columns may have changed
+                // if e.g. a column was hidden or shown. We want to reflect those individual changes.
+                for (GridColumn column : columns) {
+                    Integer newWidth = oldWidths.get(column.getElement());
+                    if (newWidth != null) {
+                        column.setWidth(newWidth);
                     }
                 }
             }
@@ -698,6 +717,7 @@ public abstract class LightGrid extends Canvas {
         bottomIndex = -1;
         recalculateSizes(true);
         updateScrollbars();
+        redraw();
 
         // Restore state
         if (savedFocus != null) {
@@ -739,6 +759,7 @@ public abstract class LightGrid extends Canvas {
      * If Grid controls are stacked then only the top is visible and has real client area.
      * So we cache it - all stack has the same client area
      */
+    @NotNull
     private Rectangle getCurrentOrLastClientArea() {
         Rectangle clientArea = getClientArea();
         if (clientArea.width == 0) {
@@ -749,6 +770,49 @@ public abstract class LightGrid extends Canvas {
         }
         lastClientArea = clientArea;
         return clientArea;
+    }
+
+    protected void expandColumnsToFit() {
+        int availableWidth = getAvailableColumnsWidth();
+        int totalWidth = 0;
+        for (GridColumn column : columns) {
+            totalWidth += column.getWidth();
+        }
+        if (totalWidth <= 0 || totalWidth >= availableWidth) {
+            return;
+        }
+        // Scale cumulative edges so rounding cannot leave a gap or overflow the last column.
+        long packedWidth = 0;
+        int previousEdge = 0;
+        for (GridColumn column : columns) {
+            packedWidth += column.getWidth();
+            int edge = (int) (packedWidth * availableWidth / totalWidth);
+            column.setWidth(edge - previousEdge, false);
+            previousEdge = edge;
+        }
+        scrollValuesObsolete = true;
+        updateScrollbars();
+        redraw();
+    }
+
+    private int getAvailableColumnsWidth() {
+        Rectangle clientArea = getCurrentOrLastClientArea();
+        if (clientArea.width <= 0) {
+            return 0;
+        }
+        // Client bounds already exclude visible native scrollbars and borders. The parent layout
+        // reserves the sibling slider gutter regardless of scrollbar visibility.
+        int nativeVerticalBarWidth = getNativeVerticalBarWidth();
+        int width = clientArea.width + (vScroll.getVisible() ? nativeVerticalBarWidth : 0);
+        // Check whether the new rows need the native vertical bar without an old horizontal bar.
+        int height = clientArea.height;
+        if (hScroll.getVisible() && getHorizontalBar() != null) {
+            height += getHorizontalBar().getSize().y;
+        }
+        if (getTableSize().y > height) {
+            width -= nativeVerticalBarWidth;
+        }
+        return Math.max(0, width - (rowHeaderVisible ? rowHeaderWidth : 0));
     }
 
     private void createChildColumns(GridColumn parent) {
@@ -763,8 +827,7 @@ public abstract class LightGrid extends Canvas {
     }
 
     @Nullable
-    public GridCell posToCell(GridPos pos)
-    {
+    public GridCell posToCell(@NotNull GridPos pos) {
         if (pos.col < 0 || pos.row < 0) {
             return null;
         }
@@ -775,14 +838,14 @@ public abstract class LightGrid extends Canvas {
     }
 
     @NotNull
-    public GridPos cellToPos(GridCell cell)
-    {
+    public GridPos cellToPos(@NotNull GridCell cell) {
         int colIndex = columns.indexOf(cell.col);
         int rowIndex = ArrayUtils.indexOf(gridRows, cell.row);
         return new GridPos(colIndex, rowIndex);
     }
 
-    public IGridColumn getColumnByElement(Object element) {
+    @Nullable
+    public IGridColumn getColumnByElement(@NotNull Object element) {
         for (IGridColumn col : columns) {
             if (col.getElement() == element) {
                 return col;
@@ -791,6 +854,7 @@ public abstract class LightGrid extends Canvas {
         return null;
     }
 
+    @NotNull
     public Object getColumnElement(int col) {
         return columns.get(col).getElement();
     }
@@ -801,10 +865,13 @@ public abstract class LightGrid extends Canvas {
         return column == null ? -1 : column.getIndex();
     }
 
+    @NotNull
     public Rectangle getColumnBounds(int col) {
-        return getColumn(col).getBounds();
+        GridColumn column = getColumn(col);
+        return clipToDataArea(column.getBounds(), column.isPinned());
     }
 
+    @Nullable
     public IGridRow getRowByElement(int fromIndex, Object element) {
         for (int i = fromIndex; i < gridRows.length; i++) {
             if (gridRows[i].getElement() == element) {
@@ -832,8 +899,7 @@ public abstract class LightGrid extends Canvas {
     }
 
     @Override
-    public Color getBackground()
-    {
+    public Color getBackground() {
         if (backgroundColor == null) {
             backgroundColor = super.getBackground();
         }
@@ -863,47 +929,20 @@ public abstract class LightGrid extends Canvas {
         getContentProvider().resetColors();
     }
 
-    /**
-     * Adds the listener to the collection of listeners who will be notified
-     * when the receiver's selection changes, by sending it one of the messages
-     * defined in the {@code SelectionListener} interface.
-     * <p/>
-     * Cell selection events may have <code>Event.detail = SWT.DRAG</code> when the
-     * user is drag selecting multiple cells.  A follow up selection event will be generated
-     * when the drag is complete.
-     *
-     * @param listener the listener which should be notified
-     */
-    public void addSelectionListener(SelectionListener listener)
-    {
+    public void addSelectionListener(@NotNull SelectionListener listener) {
         checkWidget();
-        if (listener == null) {
-            SWT.error(SWT.ERROR_NULL_ARGUMENT);
-        }
-        addListener(SWT.Selection, new TypedListener(listener));
-        addListener(SWT.DefaultSelection, new TypedListener(listener));
+        addListener(SWT.Selection, event -> listener.widgetSelected(new SelectionEvent(event)));
+        addListener(SWT.DefaultSelection, event -> listener.widgetDefaultSelected(new SelectionEvent(event)));
     }
 
-    /**
-     * Removes the listener from the collection of listeners who will be
-     * notified when the receiver's selection changes.
-     *
-     * @param listener the listener which should no longer be notified
-     * @see SelectionListener
-     * @see #addSelectionListener(SelectionListener)
-     */
-    public void removeSelectionListener(SelectionListener listener)
-    {
+    public void removeSelectionListener(@NotNull SelectionListener listener) {
         checkWidget();
         removeListener(SWT.Selection, listener);
         removeListener(SWT.DefaultSelection, listener);
     }
 
-
-
     @Override
-    public Point computeSize(int wHint, int hHint, boolean changed)
-    {
+    public Point computeSize(int wHint, int hHint, boolean changed) {
         checkWidget();
 
         Point prefSize = null;
@@ -917,10 +956,7 @@ public abstract class LightGrid extends Canvas {
         int y = 0;
 
         if (wHint == SWT.DEFAULT) {
-            x += prefSize.x;
-            if (getVerticalBar() != null) {
-                x += getVerticalBar().getSize().x;
-            }
+            x += prefSize.x + getNativeVerticalBarWidth();
         } else {
             x = wHint;
         }
@@ -937,12 +973,17 @@ public abstract class LightGrid extends Canvas {
         return new Point(x, y);
     }
 
+    private int getNativeVerticalBarWidth() {
+        // A sibling Slider is already accounted for by the parent layout.
+        ScrollBar bar = getVerticalBar();
+        return bar == null ? 0 : bar.getSize().x;
+    }
+
     /**
      * Deselects all selected items in the receiver.  If cell selection is enabled,
      * all cells are deselected.
      */
-    public void deselectAll()
-    {
+    public void deselectAll() {
         checkWidget();
 
         selectedCells.clear();
@@ -951,8 +992,7 @@ public abstract class LightGrid extends Canvas {
     }
 
     @NotNull
-    public GridColumn getColumn(int index)
-    {
+    public GridColumn getColumn(int index) {
         return columns.get(index);
     }
 
@@ -964,26 +1004,22 @@ public abstract class LightGrid extends Canvas {
      * @return the column at the given point
      */
     @Nullable
-    private GridColumn getColumn(Point point)
-    {
+    private GridColumn getColumn(@NotNull Point point) {
         checkWidget();
-        if (point == null) {
-            SWT.error(SWT.ERROR_NULL_ARGUMENT);
-            return null;
-        }
 
         int x2 = 0;
 
         if (rowHeaderVisible) {
-            if (point.x <= rowHeaderWidth) {
+            if (isRowHeaderAt(point.x)) {
                 return null;
             }
 
-            x2 += rowHeaderWidth;
+            x2 += getLeadingHeaderWidth();
         }
 
         int pinnedColumnsWidth = getPinnedColumnsWidth();
-        if (pinnedColumnsWidth > 0 && point.x <= pinnedColumnsWidth + rowHeaderWidth) {
+        int pinnedEnd = pinnedColumnsWidth + getLeadingHeaderWidth();
+        if (pinnedColumnsWidth > 0 && (hasTrailingRowHeader() ? point.x < pinnedEnd : point.x <= pinnedEnd)) {
             return getColumnWithOffset(point, x2, true);
         }
 
@@ -994,7 +1030,7 @@ public abstract class LightGrid extends Canvas {
     }
 
     @Nullable
-    private GridColumn getColumnWithOffset(Point point, int x2, boolean pinned) {
+    private GridColumn getColumnWithOffset(@NotNull Point point, int x2, boolean pinned) {
         GridColumn overThis = null;
         for (GridColumn column : columns) {
             if (column.isPinned() != pinned) {
@@ -1027,23 +1063,22 @@ public abstract class LightGrid extends Canvas {
      *
      * @return the number of columns
      */
-    public int getColumnCount()
-    {
+    public int getColumnCount() {
         return columns.size();
     }
 
-    Collection<GridColumn> getColumns()
-    {
+    @NotNull
+    Collection<GridColumn> getColumns() {
         return columns;
     }
 
-    public IGridScrollBar getHorizontalScrollBarProxy()
-    {
+    public IGridScrollBar getHorizontalScrollBarProxy() {
         return hScroll;
     }
 
-    public IGridScrollBar getVerticalScrollBarProxy()
-    {
+    /** Returns the grid's vertical scroller, including when it is a separate control. */
+    @NotNull
+    public IGridScrollBar getVerticalScrollBarProxy() {
         return vScroll;
     }
 
@@ -1053,24 +1088,60 @@ public abstract class LightGrid extends Canvas {
      *
      * @return height of the column header row
      */
-    public int getHeaderHeight()
-    {
+    public int getHeaderHeight() {
         return headerHeight;
     }
 
-    private int getRowHeaderWidth()
-    {
+    public int getRowHeaderWidth() {
         return rowHeaderWidth;
     }
 
-    public int getRow(Point point)
-    {
-        checkWidget();
+    public boolean isRowHeaderOnRight() {
+        return rowHeaderOnRight;
+    }
 
-        if (point == null) {
-            SWT.error(SWT.ERROR_NULL_ARGUMENT);
-            return -1;
+    public void setRowHeaderOnRight(boolean onRight) {
+        checkWidget();
+        if (rowHeaderOnRight != onRight) {
+            rowHeaderOnRight = onRight;
+            if (!columns.isEmpty() || gridRows.length > 0) {
+                refreshHoverState();
+            }
+            redraw();
         }
+    }
+
+    /** Left edge of the row header in client coordinates. */
+    public int getRowHeaderX() {
+        return hasTrailingRowHeader() ? getDataEndX(getClientArea().width) : 0;
+    }
+
+    private boolean isRowHeaderAt(int x) {
+        return rowHeaderOnRight ? rowHeaderVisible && x >= getRowHeaderX() : x <= rowHeaderWidth;
+    }
+
+    private boolean hasTrailingRowHeader() {
+        return rowHeaderVisible && rowHeaderOnRight;
+    }
+
+    private int getLeadingHeaderWidth() {
+        return rowHeaderOnRight ? 0 : rowHeaderWidth;
+    }
+
+    private int getDataStartX() {
+        return rowHeaderVisible ? getLeadingHeaderWidth() : 0;
+    }
+
+    private int getDataEndX(int clientWidth) {
+        return hasTrailingRowHeader() ? Math.max(0, clientWidth - rowHeaderWidth) : clientWidth;
+    }
+
+    int getRowHeaderBorderX(int x, int width) {
+        return rowHeaderOnRight ? x : x + width - 1;
+    }
+
+    public int getRow(@NotNull Point point) {
+        checkWidget();
 
         final Rectangle clientArea = getClientArea();
         if (point.x < 0 || point.x > clientArea.width) return -1;
@@ -1108,36 +1179,18 @@ public abstract class LightGrid extends Canvas {
      *
      * @return the number of items
      */
-    public int getItemCount()
-    {
+    public int getItemCount() {
         return gridRows.length;
     }
 
     /**
      * Returns the default height of the items
-     *
-     * @return default height of items
-     * @see #setItemHeight(int)
      */
-    public int getItemHeight()
-    {
+    public int getItemHeight() {
         return itemHeight;
     }
 
-    /**
-     * Sets the default height for this <code>Grid</code>'s items.  When
-     * this method is called, all existing items are resized
-     * to the specified height and items created afterwards will be
-     * initially sized to this height.
-     * <p/>
-     * As long as no default height was set by the client through this method,
-     * the preferred height of the first item in this <code>Grid</code> is
-     * used as a default for all items (and is returned by {@link #getItemHeight()}).
-     *
-     * @param height default height in pixels
-     */
-    private void setItemHeight(int height)
-    {
+    private void setItemHeight(int height) {
         checkWidget();
         if (height < 1)
             SWT.error(SWT.ERROR_INVALID_ARGUMENT);
@@ -1160,11 +1213,12 @@ public abstract class LightGrid extends Canvas {
         this.lineColor = lineColor;
     }
 
+    @NotNull
     public Color getLineSelectedColor() {
         return lineSelectedColor;
     }
 
-    public void setLineSelectedColor(Color lineSelectedColor) {
+    public void setLineSelectedColor(@NotNull Color lineSelectedColor) {
         this.lineSelectedColor = lineSelectedColor;
     }
 
@@ -1173,8 +1227,7 @@ public abstract class LightGrid extends Canvas {
      *
      * @return Returns the linesVisible.
      */
-    public boolean isLinesVisible()
-    {
+    public boolean isLinesVisible() {
         return linesVisible;
     }
 
@@ -1183,8 +1236,7 @@ public abstract class LightGrid extends Canvas {
      *
      * @return next visible item or null
      */
-    private int getNextVisibleItem(int index)
-    {
+    private int getNextVisibleItem(int index) {
         if (index >= getItemCount()) {
             return -1;
         }
@@ -1201,8 +1253,7 @@ public abstract class LightGrid extends Canvas {
      *
      * @return previous visible item or if item==null last visible item
      */
-    private int getPreviousVisibleItem(int index)
-    {
+    private int getPreviousVisibleItem(int index) {
         if (index == 0) {
             return -1;
         }
@@ -1216,8 +1267,7 @@ public abstract class LightGrid extends Canvas {
      * @return previous visible column or null
      */
     @Nullable
-    private GridColumn getPreviousVisibleColumn(GridColumn column)
-    {
+    private GridColumn getPreviousVisibleColumn(@NotNull GridColumn column) {
         int index = indexOf(column);
         if (index <= 0)
             return null;
@@ -1225,15 +1275,8 @@ public abstract class LightGrid extends Canvas {
         return columns.get(index - 1);
     }
 
-    /**
-     * Returns the next visible column in the table.
-     *
-     * @param column column
-     * @return next visible column or null
-     */
     @Nullable
-    private GridColumn getNextVisibleColumn(GridColumn column)
-    {
+    private GridColumn getNextVisibleColumn(@NotNull GridColumn column) {
         int index = indexOf(column);
 
         if (index < 0 || index >= columns.size() - 1)
@@ -1242,13 +1285,7 @@ public abstract class LightGrid extends Canvas {
         return columns.get(index + 1);
     }
 
-    /**
-     * Returns the number of selected cells contained in the receiver.
-     *
-     * @return the number of selected cells
-     */
-    private int getCellSelectionCount()
-    {
+    private int getCellSelectionCount() {
         return selectedCells.size();
     }
 
@@ -1259,8 +1296,7 @@ public abstract class LightGrid extends Canvas {
      *
      * @return the index of the selected item
      */
-    public int getSelectionIndex()
-    {
+    public int getSelectionIndex() {
         if (selectedCells.isEmpty())
             return -1;
 
@@ -1274,8 +1310,7 @@ public abstract class LightGrid extends Canvas {
      *
      * @return the index of the top item
      */
-    public int getTopIndex()
-    {
+    public int getTopIndex() {
         if (topIndex != -1)
             return topIndex;
 
@@ -1303,8 +1338,7 @@ public abstract class LightGrid extends Canvas {
      *
      * @return the index of the bottom item
      */
-    public int getBottomIndex()
-    {
+    public int getBottomIndex() {
         if (bottomIndex != -1)
             return bottomIndex;
 
@@ -1335,9 +1369,7 @@ public abstract class LightGrid extends Canvas {
      * @param endIndex   index of the last item in the range or -1 to use the last visible item in this grid
      */
     @Nullable
-    private RowRange getRowRange(int startIndex, int endIndex)
-    {
-
+    private RowRange getRowRange(int startIndex, int endIndex) {
         // parameter preparation
         int itemCount = getItemCount();
         if (startIndex == -1) {
@@ -1387,9 +1419,12 @@ public abstract class LightGrid extends Canvas {
      * @return range of grid rows
      * @see RowRange
      */
-    private RowRange getRowRange(int startIndex, int availableHeight,
-                                 boolean forceEndCompletelyInside, boolean inverse)
-    {
+    private RowRange getRowRange(
+        int startIndex,
+        int availableHeight,
+        boolean forceEndCompletelyInside,
+        boolean inverse
+    ) {
         // parameter preparation
         if (startIndex == -1) {
             if (!inverse) {
@@ -1448,8 +1483,7 @@ public abstract class LightGrid extends Canvas {
      *
      * @return height of plain grid
      */
-    private int getGridHeight()
-    {
+    private int getGridHeight() {
         RowRange range = getRowRange(-1, -1);
         return range != null ? range.height : 0;
     }
@@ -1461,13 +1495,12 @@ public abstract class LightGrid extends Canvas {
      *
      * @return height of visible grid in pixels
      */
-    private int getVisibleGridHeight()
-    {
+    private int getVisibleGridHeight() {
         Rectangle clientArea = getClientArea();
         return getVisibleGridHeight(clientArea);
     }
 
-    private int getVisibleGridHeight(Rectangle clientArea) {
+    private int getVisibleGridHeight(@NotNull Rectangle clientArea) {
         return clientArea.height - (columnHeadersVisible ? headerHeight : 0);
     }
 
@@ -1479,8 +1512,7 @@ public abstract class LightGrid extends Canvas {
      * @param column the search column
      * @return the index of the column
      */
-    int indexOf(GridColumn column)
-    {
+    int indexOf(@Nullable GridColumn column) {
         if (column == null) {
             return -1;
         }
@@ -1499,8 +1531,7 @@ public abstract class LightGrid extends Canvas {
      *
      * @return the receiver's row header's visibility state
      */
-    private boolean isRowHeaderVisible()
-    {
+    public boolean isRowHeaderVisible() {
         return rowHeaderVisible;
     }
 
@@ -1510,11 +1541,7 @@ public abstract class LightGrid extends Canvas {
      * @param cell cell
      * @return true if the cell is selected.
      */
-    private boolean isCellSelected(GridPos cell)
-    {
-        if (cell == null)
-            SWT.error(SWT.ERROR_NULL_ARGUMENT);
-
+    private boolean isCellSelected(@NotNull GridPos cell) {
         return selectedCells.contains(cell);
     }
 
@@ -1541,8 +1568,7 @@ public abstract class LightGrid extends Canvas {
     /**
      * Removes all of the items from the receiver.
      */
-    public void removeAll()
-    {
+    public void removeAll() {
         checkWidget();
         deselectAll();
         vScroll.setSelection(0);
@@ -1569,8 +1595,7 @@ public abstract class LightGrid extends Canvas {
      *
      * @param index the index of the item to select
      */
-    public void select(int index)
-    {
+    public void select(int index) {
         checkWidget();
 
         if (index < 0 || index >= getItemCount()) return;
@@ -1597,8 +1622,7 @@ public abstract class LightGrid extends Canvas {
      * @param end   the end of the range
      * @see LightGrid#setSelection(int,int)
      */
-    public void select(int start, int end)
-    {
+    public void select(int start, int end) {
         checkWidget();
 
         if (selectionType == SWT.SINGLE && start != end) return;
@@ -1633,14 +1657,8 @@ public abstract class LightGrid extends Canvas {
      * @param indices the array of indices for the items to select
      * @see LightGrid#setSelection(int[])
      */
-    public void select(int[] indices)
-    {
+    public void select(@NotNull int[] indices) {
         checkWidget();
-
-        if (indices == null) {
-            SWT.error(SWT.ERROR_NULL_ARGUMENT);
-            return;
-        }
 
         if (selectionType == SWT.SINGLE && indices.length > 1) return;
 
@@ -1658,8 +1676,7 @@ public abstract class LightGrid extends Canvas {
      * If the receiver is single-select, do nothing.  If cell selection is enabled,
      * all cells are selected.
      */
-    public void selectAll()
-    {
+    public void selectAll() {
         checkWidget();
 
         if (selectionType == SWT.SINGLE) return;
@@ -1667,44 +1684,21 @@ public abstract class LightGrid extends Canvas {
         selectAllCells();
     }
 
-    /**
-     * Marks the receiver's header as visible if the argument is {@code true},
-     * and marks it invisible otherwise.
-     *
-     * @param show the new visibility state
-     */
-    public void setHeaderVisible(boolean show)
-    {
+    public void setHeaderVisible(boolean show) {
         checkWidget();
         this.columnHeadersVisible = show;
         redraw();
     }
 
-    /**
-     * Sets the line visibility.
-     *
-     * @param linesVisible Te linesVisible to set.
-     */
-    public void setLinesVisible(boolean linesVisible)
-    {
+    public void setLinesVisible(boolean linesVisible) {
         checkWidget();
         this.linesVisible = linesVisible;
         redraw();
     }
 
-    /**
-     * Marks the receiver's row header as visible if the argument is
-     * {@code true}, and marks it invisible otherwise. When row headers are
-     * visible, horizontal scrolling is always done by column rather than by
-     * pixel.
-     *
-     * @param show the new visibility state
-     */
-    public void setRowHeaderVisible(boolean show)
-    {
+    public void setRowHeaderVisible(boolean show) {
         checkWidget();
         this.rowHeaderVisible = show;
-        //setColumnScrolling(true);
 
         redraw();
     }
@@ -1718,8 +1712,7 @@ public abstract class LightGrid extends Canvas {
      *
      * @param index the index of the item to select
      */
-    public void setSelection(int index)
-    {
+    public void setSelection(int index) {
         checkWidget();
 
         if (index >= 0 && index < getItemCount()) {
@@ -1744,8 +1737,7 @@ public abstract class LightGrid extends Canvas {
      * @see LightGrid#deselectAll()
      * @see LightGrid#select(int,int)
      */
-    public void setSelection(int start, int end)
-    {
+    public void setSelection(int start, int end) {
         checkWidget();
 
         if (selectionType == SWT.SINGLE && start != end) return;
@@ -1776,11 +1768,8 @@ public abstract class LightGrid extends Canvas {
      * If cell selection is enabled, all cells within the given indices are selected.
      *
      * @param indices the indices of the items to select
-     * @see LightGrid#deselectAll()
-     * @see LightGrid#select(int[])
      */
-    public void setSelection(int[] indices)
-    {
+    public void setSelection(@NotNull int[] indices) {
         checkWidget();
 
         if (selectionType == SWT.SINGLE && indices.length > 1) return;
@@ -1807,8 +1796,7 @@ public abstract class LightGrid extends Canvas {
      *
      * @param index the index of the top item
      */
-    private void setTopIndex(int index)
-    {
+    private void setTopIndex(int index) {
         checkWidget();
         if (index < 0 || index >= getItemCount()) {
             return;
@@ -1830,14 +1818,12 @@ public abstract class LightGrid extends Canvas {
      * column is visible.
      *
      */
-    public void showColumn(int column)
-    {
+    public void showColumn(int column) {
         GridColumn col = getColumn(column);
         showColumn(col);
     }
 
-    public void showColumn(Object element)
-    {
+    public void showColumn(@Nullable Object element) {
         for (GridColumn column : columns) {
             if (column.getElement() == element) {
                 showColumn(column);
@@ -1846,8 +1832,7 @@ public abstract class LightGrid extends Canvas {
         }
     }
 
-    private void showColumn(@NotNull GridColumn col)
-    {
+    private void showColumn(@NotNull GridColumn col) {
         checkWidget();
 
         if (!hScroll.getVisible()) {
@@ -1856,10 +1841,7 @@ public abstract class LightGrid extends Canvas {
 
         int x = getColumnHeaderXPosition(col);
 
-        int firstVisibleX = 0;
-        if (rowHeaderVisible) {
-            firstVisibleX = rowHeaderWidth;
-        }
+        int firstVisibleX = getDataStartX();
         int pinnedColumnsWidth = getPinnedColumnsWidth();
         if (pinnedColumnsWidth > 0) {
             if (!col.isPinned()) {
@@ -1868,9 +1850,8 @@ public abstract class LightGrid extends Canvas {
         }
 
         // if its visible just return
-        final Rectangle clientArea = getClientArea();
-        if (x >= firstVisibleX
-            && (x + col.getWidth()) <= (firstVisibleX + (clientArea.width - firstVisibleX))) {
+        int endX = getDataEndX(getClientArea().width);
+        if (x >= firstVisibleX && x + col.getWidth() <= endX) {
             return;
         }
 
@@ -1878,19 +1859,19 @@ public abstract class LightGrid extends Canvas {
             if (x < firstVisibleX) {
                 hScroll.setSelection(getHScrollSelectionInPixels() - (firstVisibleX - x));
             } else {
-                if (col.getWidth() > clientArea.width - firstVisibleX) {
+                if (col.getWidth() > endX - firstVisibleX) {
                     hScroll.setSelection(getHScrollSelectionInPixels() + (x - firstVisibleX));
                 } else {
-                    x -= clientArea.width - firstVisibleX - col.getWidth();
+                    x -= endX - firstVisibleX - col.getWidth();
                     hScroll.setSelection(getHScrollSelectionInPixels() + (x - firstVisibleX));
                 }
             }
         } else {
-            if (x < firstVisibleX || col.getWidth() > clientArea.width - firstVisibleX) {
+            if (x < firstVisibleX || col.getWidth() > endX - firstVisibleX) {
                 int sel = indexOf(col);
                 hScroll.setSelection(sel);
             } else {
-                int availableWidth = clientArea.width - firstVisibleX - col.getWidth();
+                int availableWidth = endX - firstVisibleX - col.getWidth();
 
                 GridColumn prevCol = getPreviousVisibleColumn(col);
                 GridColumn currentScrollTo = col;
@@ -1923,8 +1904,7 @@ public abstract class LightGrid extends Canvas {
      * @param row row number
      * @return true if 'item' is shown
      */
-    private boolean isShown(int row)
-    {
+    private boolean isShown(int row) {
         checkWidget();
 
         if (row == -1)
@@ -1987,8 +1967,7 @@ public abstract class LightGrid extends Canvas {
      * selection is visible.
      *
      */
-    public void showSelection()
-    {
+    public void showSelection() {
         checkWidget();
 
         if (scrollValuesObsolete)
@@ -2004,7 +1983,6 @@ public abstract class LightGrid extends Canvas {
     /**
      * Computes and sets the height of the header row. This method will ask for
      * the preferred size of all the column headers and use the max.
-     * @param decreaseSize
      */
     private void computeHeaderSizes(GC gc, boolean decreaseSize)
     {
@@ -2047,15 +2025,8 @@ public abstract class LightGrid extends Canvas {
      * @param column given column
      * @return x position
      */
-    private int getColumnHeaderXPosition(@NotNull GridColumn column)
-    {
-        int x = 0;
-
-        x -= getHScrollSelectionInPixels();
-
-        if (rowHeaderVisible) {
-            x += rowHeaderWidth;
-        }
+    private int getColumnHeaderXPosition(@NotNull GridColumn column) {
+        int x = getDataStartX() - getHScrollSelectionInPixels();
         column = column.getFirstLeaf();
         for (GridColumn column2 : columns) {
             if (column2 == column) {
@@ -2074,8 +2045,7 @@ public abstract class LightGrid extends Canvas {
      *
      * @return the horizontal scroll selection in pixels
      */
-    private int getHScrollSelectionInPixels()
-    {
+    private int getHScrollSelectionInPixels() {
         int selection = hScroll.getSelection();
         if (columnScrolling) {
             int pixels = 0;
@@ -2092,8 +2062,7 @@ public abstract class LightGrid extends Canvas {
      *
      * @return the preferred size of the table.
      */
-    private Point getTableSize()
-    {
+    private Point getTableSize() {
         int x = 0;
         int y = 0;
 
@@ -2120,8 +2089,7 @@ public abstract class LightGrid extends Canvas {
      *
      * @param x mouse x
      */
-    private void handleColumnResizerDragging(int x)
-    {
+    private void handleColumnResizerDragging(int x) {
         int newWidth = resizingColumnStartWidth + (x - resizingStartX);
         if (newWidth < MIN_COLUMN_HEADER_WIDTH) {
             newWidth = MIN_COLUMN_HEADER_WIDTH;
@@ -2154,35 +2122,39 @@ public abstract class LightGrid extends Canvas {
      * @param x mouse x
      * @param y mouse y
      */
-    private void handleHoverOnColumnHeader(int x, int y)
-    {
+    private void handleHoverOnColumnHeader(int x, int y) {
         boolean overSorter = false, overResizer = false, overFilter = false;
         hoveringOnHeader = false;
         boolean overIcon = false;
 
         if (y <= headerHeight) {
-            int x2 = 0;
-
-            if (rowHeaderVisible) {
-                x2 += rowHeaderWidth;
-            }
-
-            x2 -= getHScrollSelectionInPixels();
-
-            if (x < x2) {
+            int x2 = getDataStartX() - getHScrollSelectionInPixels();
+            boolean trailingHeader = hasTrailingRowHeader();
+            int cornerEnd = trailingHeader ? getClientArea().width : x2;
+            if (trailingHeader ? x >= getDataEndX(cornerEnd) : x < cornerEnd) {
                 int ltSort = getContentProvider().getSortOrder(null);
-                if (ltSort != SWT.NONE 
-                		&& x > x2 - GridColumnRenderer.SORT_WIDTH - GridColumnRenderer.ARROW_MARGIN 
-                		&& x < x2 - GridColumnRenderer.ARROW_MARGIN 
-                		&& y > GridColumnRenderer.TOP_MARGIN)
-                {
+                if (ltSort != SWT.NONE
+                    && x > cornerEnd - GridColumnRenderer.SORT_WIDTH - GridColumnRenderer.ARROW_MARGIN
+                    && x < cornerEnd - GridColumnRenderer.ARROW_MARGIN
+                    && y > GridColumnRenderer.TOP_MARGIN) {
                     columnBeingSorted = null;
                     overSorter = true;
                 }
 
             } else {
-                if (x > getRowHeaderWidth()) {
+                if (rowHeaderOnRight ? x >= 0 : x > rowHeaderWidth) {
+                    int pinnedEnd = trailingHeader ? getPinnedColumnsWidth() : 0;
+                    if (pinnedEnd > 0 && x < pinnedEnd) {
+                        x2 = 0;
+                    }
                     for (GridColumn column : columns) {
+                        if (pinnedEnd > 0 && column.isPinned() != (x < pinnedEnd)) {
+                            if (!column.isPinned()) {
+                                break;
+                            }
+                            x2 += column.getWidth();
+                            continue;
+                        }
                         if (x >= x2 && x <= x2 + column.getWidth()) {
                             hoveringOnHeader = true;
                             if (column.isOverSortArrow(x - x2, y)) {
@@ -2223,8 +2195,6 @@ public abstract class LightGrid extends Canvas {
 //                gc.dispose();
 //            }
 
-        } else if (x <= rowHeaderWidth) {
-            // Hover in row header
         }
         if (overSorter != hoveringOnColumnSorter) {
             if (overSorter) {
@@ -2276,12 +2246,12 @@ public abstract class LightGrid extends Canvas {
         draggingRow = null;
 
         boolean overExpander = false;
-        if ((!rowHeaderVisible || y > headerHeight) && x <= rowHeaderWidth) {
+        if ((!columnHeadersVisible || y > headerHeight) && isRowHeaderAt(x)) {
             hoveringOnRowHeader = true;
             int row = getRow(new Point(x, y));
             if (row != -1) {
                 hoveringRow = row;
-                overExpander = GridRowRenderer.isOverExpander(x, getRow(row).getLevel());
+                overExpander = GridRowRenderer.isOverExpander(x - getRowHeaderX(), getRow(row).getLevel());
             }
         } else {
             hoveringOnRowHeader = false;
@@ -2302,14 +2272,8 @@ public abstract class LightGrid extends Canvas {
      * @return the cell at the given point
      */
     @Nullable
-    public GridPos getCell(Point point)
-    {
+    public GridPos getCell(@NotNull Point point) {
         checkWidget();
-
-        if (point == null) {
-            SWT.error(SWT.ERROR_NULL_ARGUMENT);
-            return null;
-        }
 
         if (point.x < 0 || point.x > getClientArea().width) return null;
 
@@ -2338,9 +2302,9 @@ public abstract class LightGrid extends Canvas {
 
     private int getPinnedColumnsWidth() {
         int x = 0;
-        for (int k = 0; k < columns.size(); k++) {
-            if (columns.get(k).isPinned()) {
-                x += columns.get(k).getWidth();
+        for (GridColumn column : columns) {
+            if (column.isPinned()) {
+                x += column.getWidth();
             } else {
                 break;
             }
@@ -2358,29 +2322,31 @@ public abstract class LightGrid extends Canvas {
         gc.setBackground(getBackground());
         int redrawRow = -1;
         GridColumn redrawColumn = null;
-        if (e.data instanceof RedrawCell redrawCell) {
-            redrawRow = redrawCell.row;
-            redrawColumn = redrawCell.column;
+        if (e.data instanceof RedrawCell(int row, GridColumn column)) {
+            redrawRow = row;
+            redrawColumn = column;
         }
         boolean isSingleCellPaint = redrawRow >= 0 || redrawColumn != null;
-
-        //this.drawBackground(gc, 0, 0, getSize().x, getSize().y);
 
         if (scrollValuesObsolete) {
             updateScrollbars();
             scrollValuesObsolete = false;
         }
 
+        final Rectangle clientArea = getClientArea();
+        final int dataStart = getDataStartX();
+        final int dataEnd = getDataEndX(clientArea.width);
+        final boolean trailingHeader = hasTrailingRowHeader();
+        final int trailingHeaderWidth = clientArea.width - dataEnd;
         int y = 0;
 
         if (columnHeadersVisible) {
             if (!isSingleCellPaint) {
-                paintHeader(gc);
+                paintHeader(gc, dataStart, dataEnd, trailingHeaderWidth);
             }
             y += headerHeight;
         }
 
-        final Rectangle clientArea = getClientArea();
         int availableHeight = clientArea.height - y;
         int itemHeight = getItemHeight();
         int visibleRows = availableHeight / itemHeight + 1;
@@ -2404,23 +2370,22 @@ public abstract class LightGrid extends Canvas {
                 y += itemHeight + 1;
                 continue;
             }
-            int x = 0;
-
-            x -= hScrollSelectionInPixels;
+            int x = dataStart + pinnedColumnsWidth - hScrollSelectionInPixels;
+            boolean repaintTrailingHeader = !isSingleCellPaint;
 
             // get the item to draw
             if (row >= 0 && row < getItemCount()) {
 
-                boolean cellInRowSelected = selectedRows.containsKey(row);
-
-                if (rowHeaderVisible) {
+                if (rowHeaderVisible && !rowHeaderOnRight) {
                     // row header is actually painted later
-                    x += rowHeaderWidth - 1;
+                    x--;
                 }
-                x += pinnedColumnsWidth;
 
                 // draw regular cells for each column
                 for (int k = 0, columnsSize = columns.size(); k < columnsSize; k++) {
+                    if (trailingHeader && (dataEnd == 0 || x >= dataEnd)) {
+                        break;
+                    }
                     GridColumn column = columns.get(k);
                     if (column.isPinned()) {
                         continue;
@@ -2429,7 +2394,7 @@ public abstract class LightGrid extends Canvas {
                     int width = column.getWidth();
 
                     if (redrawColumn == null || redrawColumn == column) {
-                        if (x + width >= 0 && x < clientArea.width) {
+                        if (x + width >= 0 && x < dataEnd) {
 
                             cellBounds.x = x;
                             cellBounds.y = y;
@@ -2438,60 +2403,53 @@ public abstract class LightGrid extends Canvas {
 
                             testPos.col = k;
                             testPos.row = row;
-                            cellRenderer.paint(
-                                gc,
-                                cellBounds,
-                                selectedCells.contains(testPos),
-                                focusItem == row && focusColumn == column,
-                                hoveringItem == row && hoveringColumn == column,
-                                column,
-                                gridRows[row]
-                            );
+                            boolean clipSingleCell = trailingHeader && isSingleCellPaint && x + width < dataEnd;
+                            if (clipSingleCell) {
+                                gc.setClipping(0, y, dataEnd, itemHeight);
+                            } else if (trailingHeader && x + width >= dataEnd) {
+                                repaintTrailingHeader = true;
+                            }
+                            try {
+                                cellRenderer.paint(
+                                    gc,
+                                    cellBounds,
+                                    selectedCells.contains(testPos),
+                                    focusItem == row && focusColumn == column,
+                                    hoveringItem == row && hoveringColumn == column,
+                                    column,
+                                    gridRows[row]
+                                );
+                            } finally {
+                                if (clipSingleCell) {
+                                    gc.setClipping((Rectangle) null);
+                                }
+                            }
                         }
                     }
 
                     x += width;
                 }
 
-                if (x < clientArea.width && !isSingleCellPaint) {
-                    drawEmptyCell(gc, x, y, clientArea.width - x + 1, itemHeight);
+                if (x < dataEnd && !isSingleCellPaint) {
+                    drawEmptyCell(gc, x, y, dataEnd - x + 1, itemHeight);
                 }
 
-                x = 0;
-
-                if (rowHeaderVisible) {
-
-                    if (y >= headerHeight && !isSingleCellPaint) {
-                        cellBounds.x = 0;
-                        cellBounds.y = y;
-                        cellBounds.width = rowHeaderWidth;
-                        cellBounds.height = itemHeight + 1;
-
-                        gc.setClipping(cellBounds);
-                        try {
-                            IGridRow gridRow = gridRows[row];
-                            rowHeaderRenderer.paint(
-                                gc,
-                                cellBounds,
-                                cellInRowSelected,
-                                gridRow.getLevel(),
-                                getRowState(gridRow),
-                                gridRow);
-                        } finally {
-                            gc.setClipping((Rectangle)null);
-                        }
-                    }
-                    x += rowHeaderWidth;
+                if (rowHeaderVisible && !rowHeaderOnRight && y >= headerHeight && !isSingleCellPaint) {
+                    paintRowHeader(gc, cellBounds, 0, y, rowHeaderWidth, itemHeight, row);
                 }
+                x = dataStart;
                 {
                     // paint pinned columns
                     for (int k = 0; k < columns.size(); k++) {
                         GridColumn pc = columns.get(k);
-                        if (!pc.isPinned()) {
+                        if (!pc.isPinned() || (trailingHeader && x >= dataEnd)) {
                             break;
                         }
                         int width = pc.getWidth();
                         if (pinnedColumnsWidth > 0 || redrawColumn == null || redrawColumn == pc) {
+                            if (trailingHeader && x + width >= dataEnd) {
+                                repaintTrailingHeader = true;
+                            }
                             cellBounds.x = x;
                             cellBounds.y = y;
                             cellBounds.width = width;
@@ -2519,33 +2477,35 @@ public abstract class LightGrid extends Canvas {
                         x += width;
                     }
                 }
-            } else if (!isSingleCellPaint) {
-
-                if (rowHeaderVisible) {
-                    //row header is actually painted later
-                    x += rowHeaderWidth;
+                // A partially visible cell (including a pinned one) can extend under the trailing header.
+                if (trailingHeaderWidth > 0 && repaintTrailingHeader) {
+                    paintRowHeader(gc, cellBounds, dataEnd, y, trailingHeaderWidth, itemHeight, row);
                 }
-                x += pinnedColumnsWidth;
-
+            } else if (!isSingleCellPaint) {
+                if (!trailingHeader) {
+                    x = dataStart + pinnedColumnsWidth;
+                }
                 for (GridColumn column : columns) {
+                    if (trailingHeader && x >= dataEnd) break;
                     if (column.isPinned()) continue;
                     drawEmptyCell(gc, x, y, column.getWidth(), itemHeight);
                     x += column.getWidth();
                 }
-                if (x < clientArea.width) {
-                    drawEmptyCell(gc, x, y, clientArea.width - x + 1, itemHeight);
+                if (x < dataEnd) {
+                    drawEmptyCell(gc, x, y, dataEnd - x + 1, itemHeight);
                 }
 
-                x = 0;
-
-                if (rowHeaderVisible) {
-                    drawEmptyRowHeader(gc, x, y, rowHeaderWidth, itemHeight + 1);
-                    x += rowHeaderWidth;
+                if (rowHeaderVisible && !rowHeaderOnRight) {
+                    drawEmptyRowHeader(gc, 0, y, rowHeaderWidth, itemHeight + 1);
                 }
+                x = dataStart;
                 for (GridColumn column : columns) {
-                    if (!column.isPinned()) break;
+                    if (!column.isPinned() || (trailingHeader && x >= dataEnd)) break;
                     drawEmptyCell(gc, x, y, column.getWidth(), itemHeight);
                     x += column.getWidth();
+                }
+                if (trailingHeaderWidth > 0) {
+                    drawEmptyRowHeader(gc, dataEnd, y, trailingHeaderWidth, itemHeight + 1);
                 }
             }
 
@@ -2554,18 +2514,14 @@ public abstract class LightGrid extends Canvas {
         }
 
         // Draw lines in the end. Do not paint lines to grid cell to optimize performance
-        if (this.isLinesVisible() && !isSingleCellPaint) {
+        if (this.isLinesVisible() && !isSingleCellPaint && (!trailingHeader || dataEnd > 0)) {
             gc.setForeground(this.getLineColor());
 
             int startY = 0;
-            int startX = 0;
-            int width = clientArea.width;
+            int startX = rowHeaderVisible && !rowHeaderOnRight ? dataStart - 1 : 0;
+            int lineStart = trailingHeader ? 0 : startX + 1;
+            int lineEnd = rowHeaderVisible ? dataEnd - 1 : dataEnd;
             int height = clientArea.height;
-            if (rowHeaderVisible) {
-                // row header is actually painted later
-                startX += rowHeaderWidth - 1;
-                width -= rowHeaderWidth;
-            }
             if (columnHeadersVisible) {
                 startY += headerHeight - 1;
                 height -= headerHeight;
@@ -2575,19 +2531,19 @@ public abstract class LightGrid extends Canvas {
             y = startY;
             for (int i = 0; i < visibleRows; i++) {
                 y += itemHeight + 1;
-                gc.drawLine(startX + 1, y, startX + width, y);
+                gc.drawLine(lineStart, y, lineEnd, y);
             }
 
             // Vertical lines
-            int leftSpan = getPinnedColumnsWidth();
-            if (rowHeaderVisible) {
-                leftSpan += rowHeaderWidth;
-            }
+            int leftSpan = dataStart + pinnedColumnsWidth;
             int x = startX;
             x -= hScrollSelectionInPixels;
 
             for (GridColumn column : columns) {
                 x += column.getWidth();
+                if (trailingHeader && x >= dataEnd) {
+                    break;
+                }
                 if (x < leftSpan) {
                     continue;
                 }
@@ -2595,68 +2551,74 @@ public abstract class LightGrid extends Canvas {
             }
         }
 
-        if (pinnedColumnsWidth > 0) {
+        int divider = getLeadingHeaderWidth() + pinnedColumnsWidth;
+        if (pinnedColumnsWidth > 0 && (!trailingHeader || divider < dataEnd)) {
             // draw pin divider
             gc.setForeground(this.getLineSelectedColor());
-            gc.drawLine(rowHeaderWidth + pinnedColumnsWidth - 1, 0, rowHeaderWidth + pinnedColumnsWidth - 1, y);
-            gc.drawLine(rowHeaderWidth + pinnedColumnsWidth, 0, rowHeaderWidth + pinnedColumnsWidth, y);
+            gc.drawLine(divider - 1, 0, divider - 1, y);
+            gc.drawLine(divider, 0, divider, y);
         }
 
-        if (!columns.isEmpty() && gridRows.length > 0) {
+        if (gridRows.length > 0) {
             int lastRow = row >= gridRows.length ? gridRows.length - 1 : row;
-            getContentProvider().validateDataPresence(columns.get(columns.size() - 1), gridRows[lastRow]);
+            getContentProvider().validateDataPresence(columns.isEmpty() ? null : columns.getLast(), gridRows[lastRow]);
+        } else if (!columns.isEmpty()) {
+            // Record mode can have records as columns without any attribute rows.
+            getContentProvider().validateDataPresence(columns.getLast(), null);
         }
     }
 
-    /**
-     * Paints the header.
-     *
-     * @param gc gc from paint event
-     */
-    private void paintHeader(@NotNull GC gc)
-    {
-        int x = 0;
-        int y;
-
-        x -= getHScrollSelectionInPixels();
-
-        if (rowHeaderVisible) {
-            // skip left corner
-            x += rowHeaderWidth;
+    private void paintRowHeader(@NotNull GC gc, @NotNull Rectangle bounds, int x, int y, int width, int itemHeight, int row) {
+        bounds.x = x;
+        bounds.y = y;
+        bounds.width = width;
+        bounds.height = itemHeight + 1;
+        gc.setClipping(bounds);
+        try {
+            IGridRow gridRow = gridRows[row];
+            rowHeaderRenderer.paint(gc, bounds, selectedRows.containsKey(row), gridRow.getLevel(), getRowState(gridRow), gridRow);
+        } finally {
+            gc.setClipping((Rectangle) null);
         }
-        x += getPinnedColumnsWidth();
+    }
 
-        final Rectangle clientArea = getClientArea();
-        for (int i = 0, columnsSize = topColumns.size(); i < columnsSize; i++) {
-            GridColumn column = topColumns.get(i);
+    private void paintHeader(@NotNull GC gc, int dataStart, int dataEnd, int trailingHeaderWidth) {
+        int x = dataStart + getPinnedColumnsWidth() - getHScrollSelectionInPixels();
+        for (GridColumn column : topColumns) {
             if (column.isPinned()) {
                 continue;
             }
-            if (x > clientArea.width)
+            if (trailingHeaderWidth > 0 ? dataEnd == 0 || x >= dataEnd : x > dataEnd)
                 break;
 
-            y = paintColumnHeader(gc, x, column);
+            paintColumnHeader(gc, x, column);
 
             x += column.getWidth();
         }
 
-        if (x < clientArea.width) {
-            drawEmptyColumnHeader(gc, x, 0, clientArea.width - x, headerHeight);
+        if (x < dataEnd) {
+            drawEmptyColumnHeader(gc, x, 0, dataEnd - x, headerHeight);
         }
 
-        x = 0;
-
-        if (rowHeaderVisible) {
+        if (rowHeaderVisible && !rowHeaderOnRight) {
             // paint left corner
             drawTopLeftCell(gc, 0, 0, rowHeaderWidth, headerHeight);
-            x += rowHeaderWidth;
         }
+        x = dataStart;
         for (GridColumn column : topColumns) {
-            if (column.isPinned()) {
+            if (column.isPinned() && (trailingHeaderWidth == 0 || x < dataEnd)) {
                 paintColumnHeader(gc, x, column);
                 x += column.getWidth();
             } else {
                 break;
+            }
+        }
+        if (trailingHeaderWidth > 0) {
+            gc.setClipping(dataEnd, 0, trailingHeaderWidth, headerHeight);
+            try {
+                drawTopLeftCell(gc, dataEnd, 0, trailingHeaderWidth, headerHeight);
+            } finally {
+                gc.setClipping((Rectangle) null);
             }
         }
     }
@@ -2700,9 +2662,9 @@ public abstract class LightGrid extends Canvas {
      * Manages the state of the scrollbars when new items are added or the
      * bounds are changed.
      */
-    public void updateScrollbars()
-    {
+    public void updateScrollbars() {
         Point preferredSize = getTableSize();
+        boolean externalVertical = vScroll instanceof SliderScrollBar;
 
         Rectangle clientArea = getClientArea();
 
@@ -2719,7 +2681,7 @@ public abstract class LightGrid extends Canvas {
         // area may have been added/removed.
         for (int doublePass = 1; doublePass <= 2; doublePass++) {
 
-            if (preferredSize.y > clientArea.height) {
+            if (preferredSize.y > clientArea.height && (!externalVertical || getItemCount() > 1)) {
                 vScroll.setVisible(true);
             } else {
                 vScroll.setVisible(false);
@@ -2741,12 +2703,21 @@ public abstract class LightGrid extends Canvas {
         if (vScroll.getVisible()) {
             int max = getItemCount() + 1;
             int thumb = (getVisibleGridHeight(clientArea) + 1) / (getItemHeight() + 1);
+            if (externalVertical) {
+                // A Slider needs a positive thumb, even when the viewport fits only part of one row.
+                thumb = Math.max(1, thumb);
+                max = getItemCount();
+            }
 
             // if possible, remember selection,
             // if selection is too large, just make it the max you can
             int selection = Math.min(vScroll.getSelection(), max);
 
             vScroll.setValues(selection, 0, max, thumb, 1, thumb);
+        }
+        if (externalVertical && topIndex >= 0 && topIndex != vScroll.getSelection()) {
+            topIndex = -1;
+            bottomIndex = -1;
         }
 
         // if the scrollbar is visible set its values
@@ -2755,7 +2726,7 @@ public abstract class LightGrid extends Canvas {
             if (!columnScrolling) {
                 // horizontal scrolling works pixel by pixel
 
-                int hiddenArea = preferredSize.x - clientArea.width + 1 + (vScroll.getVisible() ? vScroll.getWidth() : 0);
+                int hiddenArea = preferredSize.x - clientArea.width + 1 + (vScroll.getVisible() ? getNativeVerticalBarWidth() : 0);
 
                 // if possible, remember selection,
                 // if selection is too large, just make it the max you can
@@ -2812,12 +2783,12 @@ public abstract class LightGrid extends Canvas {
      */
     @Nullable
     private Event updateCellSelection(
-            @NotNull GridPos newCell,
-            int stateMask,
-            boolean dragging,
-            boolean reverseDuplicateSelections,
-            EventSource eventSource)
-    {
+        @NotNull GridPos newCell,
+        int stateMask,
+        boolean dragging,
+        boolean reverseDuplicateSelections,
+        @NotNull EventSource eventSource
+    ) {
         return updateCellSelection(Collections.singletonList(newCell), stateMask, dragging, reverseDuplicateSelections, eventSource);
     }
 
@@ -2836,8 +2807,8 @@ public abstract class LightGrid extends Canvas {
         int stateMask,
         boolean dragging,
         boolean reverseDuplicateSelections,
-        EventSource eventSource)
-    {
+        @NotNull EventSource eventSource
+    ) {
         if (RuntimeUtils.isMacOS() && (stateMask & SWT.CTRL) == SWT.CTRL) {
             /*
              * On macOS, Ctrl + Click is a system shortcut that opens a context menu.
@@ -2865,7 +2836,7 @@ public abstract class LightGrid extends Canvas {
         if (!shift && !ctrl) {
             if (newCells.size() == 1 &&
                 newCells.size() == selectedCells.size() &&
-                newCells.get(0).equals(selectedCells.iterator().next()))
+                newCells.getFirst().equals(selectedCells.iterator().next()))
             {
                 return null;
             }
@@ -2876,8 +2847,11 @@ public abstract class LightGrid extends Canvas {
             }
 
         } else if (shift) {
+            if (newCells.isEmpty()) {
+                return null;
+            }
 
-            GridPos newCell = newCells.get(0); //shift selection should only occur with one cell, ignoring others
+            GridPos newCell = newCells.getFirst(); //shift selection should only occur with one cell, ignoring others
             oldSelection = new ArrayList<>(selectedCells);
 
             if ((focusColumn == null) || (focusItem < 0)) {
@@ -2950,9 +2924,9 @@ public abstract class LightGrid extends Canvas {
                 } while (currentColumn != endColumn && currentColumn != null);
             } while (currentItem != endItem);
 
-            if (selectedCells.equals(newCells)) {
-                return null;
-            }
+//            if (selectedCells.equals(newCells)) {
+//                return null;
+//            }
 
         } else /*if (eventSource == EventSource.MOUSE)*/ {
             // Ctrl selection works only for mouse events
@@ -2969,7 +2943,7 @@ public abstract class LightGrid extends Canvas {
             if (reverse) {
                 if (alt && newCells.size() == 1) {
                     // Alt pressed - deselect all cells selected in other rows (#6613)
-                    int row = newCells.get(0).row;
+                    int row = newCells.getFirst().row;
                     newCells = new ArrayList<>();
                     for (GridColumn col : selectedColumns) {
                         newCells.add(new GridPos(col.getIndex(), row));
@@ -2979,7 +2953,7 @@ public abstract class LightGrid extends Canvas {
             } else {
                 if (alt && newCells.size() == 1) {
                     // Alt pressed - select all cells selected in other rows (#5988)
-                    int row = newCells.get(0).row;
+                    int row = newCells.getFirst().row;
                     newCells = new ArrayList<>();
                     for (GridColumn col : selectedColumns) {
                         newCells.add(new GridPos(col.getIndex(), row));
@@ -3052,9 +3026,7 @@ public abstract class LightGrid extends Canvas {
         addPaintListener(this::onPaint);
         addListener(SWT.Resize, e -> onResize());
 
-        if (getVerticalBar() != null) {
-            getVerticalBar().addListener(SWT.Selection, e -> onScrollSelection());
-        }
+        vScroll.addSelectionListener(SelectionListener.widgetSelectedAdapter(e -> onScrollSelection()));
 
         if (getHorizontalBar() != null) {
             getHorizontalBar().addListener(SWT.Selection, e -> onScrollSelection());
@@ -3154,8 +3126,12 @@ public abstract class LightGrid extends Canvas {
      *
      * @param e event
      */
-    private void onMouseVerticalWheel(Event e)
+    private void onMouseVerticalWheel(@NotNull Event e)
     {
+        if (vScroll instanceof SliderScrollBar && e.widget == this && (e.stateMask & SWT.SHIFT) != 0) {
+            // The spreadsheet handles Shift+wheel as horizontal scrolling.
+            return;
+        }
         if (vScroll.getVisible()) {
             vScroll.handleMouseWheel(e);
             if (getVerticalBar() == null)
@@ -3181,7 +3157,7 @@ public abstract class LightGrid extends Canvas {
      *
      * @param e event
      */
-    private void onMouseDown(MouseEvent e)
+    private void onMouseDown(@NotNull MouseEvent e)
     {
         // for some reason, SWT prefers the children to get focus if
         // there are any children
@@ -3241,18 +3217,37 @@ public abstract class LightGrid extends Canvas {
                     if (dragDetect(e)) {
                         // Drag and drop started
                         headerColumnDragStarted = true;
+                        rowHeaderDragStarted = false;
+                        cellSelectionDragStarted = false;
                         return;
                     }
                 }
             } else if (hoveringOnRowHeader && hoveringRow != null) {
                 if (e.button == 1 && selectedRows.containsKey(hoveringRow) && dragDetect(e)) {
                     rowHeaderDragStarted = true;
+                    headerColumnDragStarted = false;
+                    cellSelectionDragStarted = false;
+                    return;
+                }
+            } else if (row >= 0 && e.button == 1 && CommonUtils.isBitSet(e.stateMask, SWT.MOD3)) {
+                // Reserve cell export for Alt+drag so plain drags can start a new range selection.
+                GridColumn cellColumn = getColumn(point);
+                if (cellColumn != null
+                    && !getContentProvider().isVoidCell(cellColumn, gridRows[row])
+                    && selectedCells.contains(new GridPos(cellColumn.getIndex(), row))
+                    && getContentProvider().canStartCellSelectionDrag(getCellSelection())
+                    && dragDetect(e)
+                ) {
+                    cellSelectionDragStarted = true;
+                    headerColumnDragStarted = false;
+                    rowHeaderDragStarted = false;
                     return;
                 }
             }
         }
         headerColumnDragStarted = false;
         rowHeaderDragStarted = false;
+        cellSelectionDragStarted = false;
 
         GridColumn col = null;
         if (row >= 0) {
@@ -3264,7 +3259,7 @@ public abstract class LightGrid extends Canvas {
 
             boolean altPressed = CommonUtils.isBitSet(e.stateMask, SWT.MOD3);
 
-            if (col == null && rowHeaderVisible && e.x <= rowHeaderWidth) {
+            if (col == null && rowHeaderVisible && isRowHeaderAt(e.x)) {
                 // Click on header
                 boolean shift = CommonUtils.isBitSet(e.stateMask, SWT.MOD2);
                 boolean ctrl = false;
@@ -3275,7 +3270,7 @@ public abstract class LightGrid extends Canvas {
                 if (e.button == 1 && !shift && !ctrl) {
                     IGridRow gridRow = gridRows[row];
                     if (getRowState(gridRow) != IGridContentProvider.ElementState.NONE) {
-                        if (GridRowRenderer.isOverExpander(e.x, gridRow.getLevel()))
+                        if (GridRowRenderer.isOverExpander(e.x - getRowHeaderX(), gridRow.getLevel()))
                         {
                             toggleRowExpand(getRow(row), null);
                             return;
@@ -3299,7 +3294,7 @@ public abstract class LightGrid extends Canvas {
 
                     if (!shift && !altPressed) {
                         //set focus back to the first visible column
-                        focusColumn = getColumn(new Point(rowHeaderWidth + 1, e.y));
+                        focusColumn = getColumn(new Point(rowHeaderOnRight ? 0 : rowHeaderWidth + 1, e.y));
 
                         focusItem = row;
                     }
@@ -3317,7 +3312,7 @@ public abstract class LightGrid extends Canvas {
                     }
 
                     if (!altPressed) {
-                        selectionEvent = updateCellSelection(new GridPos(col.getIndex(), row), e.stateMask, false, true, EventSource.MOUSE);
+                        updateCellSelection(new GridPos(col.getIndex(), row), e.stateMask, false, true, EventSource.MOUSE);
                     }
                     // Trigger selection event always!
                     // It makes sense if grid content was changed but selection remains the same
@@ -3331,7 +3326,7 @@ public abstract class LightGrid extends Canvas {
             } else {
                 return;
             }
-        } else if (e.button == 1 && rowHeaderVisible && e.x <= rowHeaderWidth && e.y < headerHeight) {
+        } else if (e.button == 1 && rowHeaderVisible && columnHeadersVisible && isRowHeaderAt(e.x) && e.y < headerHeight) {
             // Nothing to select
             if (getItemCount() == 0) {
                 return;
@@ -3340,7 +3335,7 @@ public abstract class LightGrid extends Canvas {
             //click on the top left corner means select everything
             selectionEvent = selectAllCellsInternal(e.stateMask);
 
-            focusColumn = getColumn(new Point(rowHeaderWidth + 1, 1));
+            focusColumn = getColumn(new Point(rowHeaderOnRight ? 0 : rowHeaderWidth + 1, 1));
             focusItem = getTopIndex();
         } else if (columnHeadersVisible && e.y <= headerHeight) {
             //column cell selection
@@ -3378,8 +3373,7 @@ public abstract class LightGrid extends Canvas {
         if (selectionEvent != null) {
             selectionEvent.stateMask = e.stateMask;
             selectionEvent.button = e.button;
-            selectionEvent.data = new GridCell(
-                col, row < 0 ? null : gridRows[row]);
+            selectionEvent.data = col == null || row < 0 ? null : new GridCell(col, gridRows[row]);
             selectionEvent.x = e.x;
             selectionEvent.y = e.y;
             notifyListeners(SWT.Selection, selectionEvent);
@@ -3396,7 +3390,7 @@ public abstract class LightGrid extends Canvas {
         return rowState != null && rowState.isColumnExpanded(column);
     }
 
-    private boolean isRowExpanded(IGridRow gridRow) {
+    private boolean isRowExpanded(@NotNull IGridRow gridRow) {
         final RowLocation gridPos = new RowLocation(gridRow);
         final RowExpandState rowState = expandedRows.get(gridPos);
         return rowState != null && rowState.isAllColumnsExpanded();
@@ -3415,7 +3409,10 @@ public abstract class LightGrid extends Canvas {
         return IGridContentProvider.ElementState.NONE;
     }
 
-    public void toggleRowExpand(@NotNull IGridRow gridRow, @Nullable IGridColumn gridColumn) {
+    public void toggleRowExpand(@Nullable IGridRow gridRow, @Nullable IGridColumn gridColumn) {
+        if (gridRow == null) {
+            return;
+        }
         final IGridContentProvider provider = getContentProvider();
 
         RowLocation gridPos = new RowLocation(gridRow);
@@ -3522,10 +3519,10 @@ public abstract class LightGrid extends Canvas {
 
                         notifyListeners(SWT.DefaultSelection, newEvent);
                     }
-                } else {
+                } else if (!rowHeaderOnRight || isRowHeaderAt(e.x)) {
                     IGridRow gridRow = gridRows[row];
                     if (getRowState(gridRow) != IGridContentProvider.ElementState.NONE) {
-                        if (!GridRowRenderer.isOverExpander(e.x, gridRow.getLevel()))
+                        if (!GridRowRenderer.isOverExpander(e.x - getRowHeaderX(), gridRow.getLevel()))
                         {
                             toggleRowExpand(gridRow, null);
                         }
@@ -3709,11 +3706,11 @@ public abstract class LightGrid extends Canvas {
 
 
                     if (hoveringColumn == null) {
-                        if (e.x > rowHeaderWidth) {
+                        if (e.x > getLeadingHeaderWidth()) {
                             //then we must be hovering way to the right
-                            intentColumn = columns.get(columns.size() - 1);
+                            intentColumn = columns.getLast();
                         } else {
-                            intentColumn = columns.get(0);
+                            intentColumn = columns.getFirst();
                         }
                     }
 
@@ -3771,11 +3768,12 @@ public abstract class LightGrid extends Canvas {
                         }
                     } else {
                         dragging = false;
-                        if (e.x <= rowHeaderWidth) {
-                            GridColumn prev = prevHoveringColumn == null ? null : getPreviousVisibleColumn(prevHoveringColumn);
-                            if (prev != null) {
-                                showColumn(prev);
-                                getCells(prev, newSelected);
+                        if (prevHoveringColumn != null && isRowHeaderAt(e.x)) {
+                            GridColumn adjacent = rowHeaderOnRight
+                                ? getNextVisibleColumn(prevHoveringColumn) : getPreviousVisibleColumn(prevHoveringColumn);
+                            if (adjacent != null) {
+                                showColumn(adjacent);
+                                getCells(adjacent, newSelected);
                                 ctrlFlag = SWT.MOD1;
                             }
                         }
@@ -3823,10 +3821,8 @@ public abstract class LightGrid extends Canvas {
      *
      * @param x mouse x coordinate
      * @param y mouse y coordinate
-     * @return
      */
-    private boolean handleHovering(int x, int y)
-    {
+    private boolean handleHovering(int x, int y) {
         boolean hoverChanged = handleCellHover(x, y);
 
         if (columnHeadersVisible) {
@@ -3845,8 +3841,7 @@ public abstract class LightGrid extends Canvas {
      * the state of the table to change and therefore the hover effects may have
      * become out of date.
      */
-    private void refreshHoverState()
-    {
+    private void refreshHoverState() {
         Point p = getDisplay().map(null, this, getDisplay().getCursorLocation());
         handleHovering(p.x, p.y);
     }
@@ -3856,8 +3851,7 @@ public abstract class LightGrid extends Canvas {
      *
      * @param e event
      */
-    private void onMouseExit(MouseEvent e)
-    {
+    private void onMouseExit(@NotNull MouseEvent e) {
         hoveringItem = -1;
         hoveringDetail = null;
         hoveringColumn = null;
@@ -3866,6 +3860,7 @@ public abstract class LightGrid extends Canvas {
 
     public void scrollHorizontally(int count) {
         Rectangle clientArea = getClientArea();
+        int dataEnd = getDataEndX(clientArea.width);
         GridColumn leftColumn = null, rightColumn = null;
         for (GridColumn column : columns) {
             if (column.isPinned()) {
@@ -3877,7 +3872,7 @@ public abstract class LightGrid extends Canvas {
                 if (bounds.x + bounds.width >= clientArea.x) {
                     leftColumn = column;
                 }
-            } else if (bounds.x + bounds.width >= clientArea.width) {
+            } else if (bounds.x + bounds.width >= dataEnd) {
                 rightColumn = column;
                 break;
             }
@@ -3897,15 +3892,12 @@ public abstract class LightGrid extends Canvas {
         }
     }
 
-    /**
-     * Key down event handler.
-     *
-     * @param e event
-     */
-    private void onKeyDown(Event e)
-    {
+    private void onKeyDown(@NotNull Event e) {
+        if (getItemCount() == 0) {
+            return;
+        }
         if (focusColumn == null) {
-            if (columns.size() == 0)
+            if (columns.isEmpty())
                 return;
 
             focusColumn = getColumn(0);
@@ -3993,7 +3985,7 @@ public abstract class LightGrid extends Canvas {
                 } else {
                     newSelection = impliedFocusItem;
                 }
-                newColumnFocus = columns.get(0);
+                newColumnFocus = columns.getFirst();
 
                 break;
             case SWT.END:
@@ -4003,7 +3995,7 @@ public abstract class LightGrid extends Canvas {
                     } else {
                         newSelection = impliedFocusItem;
                     }
-                    newColumnFocus = columns.get(columns.size() - 1);
+                    newColumnFocus = columns.getLast();
                 }
 
                 break;
@@ -4124,8 +4116,7 @@ public abstract class LightGrid extends Canvas {
     /**
      * Scrollbar selection event handler.
      */
-    private void onScrollSelection()
-    {
+    private void onScrollSelection() {
         topIndex = -1;
         bottomIndex = -1;
         refreshHoverState();
@@ -4140,13 +4131,9 @@ public abstract class LightGrid extends Canvas {
      * @param item   item
      * @return x,y of top left corner of the cell
      */
-    Point getOrigin(IGridColumn column, int item)
-    {
-        int x = 0;
-
-        if (rowHeaderVisible) {
-            x += rowHeaderWidth;
-        }
+    @NotNull
+    Point getOrigin(@NotNull IGridColumn column, int item) {
+        int x = getDataStartX();
 
         if (!column.isPinned()) {
             x -= getHScrollSelectionInPixels();
@@ -4166,10 +4153,6 @@ public abstract class LightGrid extends Canvas {
             }
 
             int currIndex = getTopIndex();
-
-            if (item == -1) {
-                SWT.error(SWT.ERROR_INVALID_ARGUMENT);
-            }
 
             while (currIndex != item) {
                 if (currIndex < item) {
@@ -4198,8 +4181,7 @@ public abstract class LightGrid extends Canvas {
      * @param y mouse y
      * @return true if a new section of the table is now being hovered
      */
-    private boolean handleCellHover(int x, int y)
-    {
+    private boolean handleCellHover(int x, int y) {
         Point point = new Point(x, y);
         final GridColumn col = getColumn(point);
         final int row = getRow(point);
@@ -4258,9 +4240,9 @@ public abstract class LightGrid extends Canvas {
                 } else {
                     newTip = hoveringColumn.getHeaderTooltip();
                 }
-            } else if (rowHeaderVisible && hoveringItem >= 0 && x <= rowHeaderWidth) {
+            } else if (rowHeaderVisible && hoveringItem >= 0 && isRowHeaderAt(x)) {
                 newTip = getLabelProvider().getToolTipText(getRow(hoveringItem));
-            } else if (rowHeaderVisible && x <= rowHeaderWidth && columnHeadersVisible && y <= headerHeight) {
+            } else if (rowHeaderVisible && isRowHeaderAt(x) && columnHeadersVisible && y <= headerHeight) {
                 // Top-left cell
                 StringBuilder status = new StringBuilder();
                 for (IGridStatusColumn gsc : getContentProvider().getStatusColumns()) {
@@ -4303,8 +4285,7 @@ public abstract class LightGrid extends Canvas {
      * @param column new column
      * @param index  index to insert new column
      */
-    void newColumn(GridColumn column, int index)
-    {
+    void newColumn(GridColumn column, int index) {
         if (index == -1) {
             columns.add(column);
         } else {
@@ -4327,8 +4308,8 @@ public abstract class LightGrid extends Canvas {
      *
      * @return cell in focus or {@code null}. x represents the column and y the row the cell is in
      */
-    public GridPos getFocusPos()
-    {
+    @NotNull
+    public GridPos getFocusPos() {
         checkWidget();
 
         int x = -1;
@@ -4367,37 +4348,18 @@ public abstract class LightGrid extends Canvas {
     }
 
     @Nullable
-    public GridCell getFocusCell()
-    {
+    public GridCell getFocusCell() {
         return posToCell(getFocusPos());
     }
-    /**
-     * Sets the focused item to the given item.
-     *
-     * @param item item to focus.
-     */
-    public void setFocusItem(int item)
-    {
+
+    public void setFocusItem(int item) {
         checkWidget();
         focusItem = item;
     }
 
-    /**
-     * Sets the focused item to the given column. Column focus is only applicable when cell
-     * selection is enabled.
-     *
-     * @param col column to focus.
-     */
-    public void setFocusColumn(int col)
-    {
+    public void setFocusColumn(int col) {
         checkWidget();
-        GridColumn column = getColumn(col);
-        if (column == null || column.getGrid() != this) {
-            SWT.error(SWT.ERROR_INVALID_ARGUMENT);
-            return;
-        }
-
-        focusColumn = column;
+        focusColumn = getColumn(col);
     }
 
     public void resetFocus() {
@@ -4411,8 +4373,7 @@ public abstract class LightGrid extends Canvas {
      *
      * @return true if the table is scrolled horizontally by column
      */
-    private boolean getColumnScrolling()
-    {
+    private boolean getColumnScrolling() {
         checkWidget();
         return columnScrolling;
     }
@@ -4424,8 +4385,7 @@ public abstract class LightGrid extends Canvas {
      * @param columnScrolling true to horizontally scroll by column, false to
      *                        scroll by pixel
      */
-    public void setColumnScrolling(boolean columnScrolling)
-    {
+    public void setColumnScrolling(boolean columnScrolling) {
         checkWidget();
 //        if (rowHeaderVisible && !columnScrolling) {
 //            return;
@@ -4436,13 +4396,7 @@ public abstract class LightGrid extends Canvas {
         redraw();
     }
 
-    /**
-     * Selects the given cell.  Invalid cells are ignored.
-     *
-     * @param cell point whose x values is a column index and y value is an item index
-     */
-    public void selectCell(@NotNull GridPos cell)
-    {
+    public void selectCell(@NotNull GridPos cell) {
         checkWidget();
 
         addToCellSelection(cell);
@@ -4450,13 +4404,7 @@ public abstract class LightGrid extends Canvas {
         redraw();
     }
 
-    /**
-     * Selects the given cells.  Invalid cells are ignored.
-     *
-     * @param cells an array of points whose x value is a column index and y value is an item index
-     */
-    public void selectCells(@NotNull Collection<GridPos> cells)
-    {
+    public void selectCells(@NotNull Collection<GridPos> cells) {
         checkWidget();
 
         for (GridPos cell : cells) {
@@ -4466,11 +4414,7 @@ public abstract class LightGrid extends Canvas {
         updateSelectionCache();
     }
 
-    /**
-     * Selects all cells in the receiver.
-     */
-    public void selectAllCells()
-    {
+    public void selectAllCells() {
         checkWidget();
         selectAllCellsInternal(0);
     }
@@ -4481,9 +4425,8 @@ public abstract class LightGrid extends Canvas {
      * @return An Event object
      */
     @Nullable
-    private Event selectAllCellsInternal(int stateMask)
-    {
-        if (columns.size() == 0)
+    private Event selectAllCellsInternal(int stateMask) {
+        if (columns.isEmpty())
             return null;
 
         if (getItemCount() == 0)
@@ -4492,7 +4435,7 @@ public abstract class LightGrid extends Canvas {
         GridColumn oldFocusColumn = focusColumn;
         int oldFocusItem = focusItem;
 
-        focusColumn = columns.get(0);
+        focusColumn = columns.getFirst();
         focusItem = 0;
 
         List<GridPos> cells = getAllCells();
@@ -4514,8 +4457,7 @@ public abstract class LightGrid extends Canvas {
      *
      * @param cell point whose x values is a column index and y value is an item index
      */
-    public void setCellSelection(@NotNull GridPos cell)
-    {
+    public void setCellSelection(@NotNull GridPos cell) {
         checkWidget();
 
         if (!isValidCell(cell))
@@ -4539,16 +4481,15 @@ public abstract class LightGrid extends Canvas {
      * @return an array representing the cell selection
      */
     @NotNull
-    public Collection<GridPos> getSelection()
-    {
+    public Collection<GridPos> getSelection() {
         if (isDisposed()) {
             return Collections.emptyList();
         }
         return Collections.unmodifiableCollection(selectedCells);
     }
 
-    public List<GridCell> getCellSelection()
-    {
+    @NotNull
+    public List<GridCell> getCellSelection() {
         if (isDisposed() || selectedCells.isEmpty()) {
             return Collections.emptyList();
         }
@@ -4570,11 +4511,7 @@ public abstract class LightGrid extends Canvas {
         if (selectedColumns.isEmpty()) {
             return Collections.emptyList();
         }
-        List<IGridColumn> selection = new ArrayList<>();
-        for (GridColumn col : selectedColumns) {
-            selection.add(col);
-        }
-        return selection;
+        return new ArrayList<>(selectedColumns);
     }
 
     public int getColumnSelectionSize() {
@@ -4585,12 +4522,8 @@ public abstract class LightGrid extends Canvas {
         return selectedRows.containsKey(row);
     }
 
-    /**
-     * Returns selected rows indexes
-     * @return indexes of selected rows
-     */
-    public Collection<Integer> getRowSelection()
-    {
+    @NotNull
+    public Collection<Integer> getRowSelection() {
         return Collections.unmodifiableCollection(selectedRows.keySet());
     }
 
@@ -4598,8 +4531,7 @@ public abstract class LightGrid extends Canvas {
         return selectedRows.size();
     }
 
-    private void getCells(GridColumn col, List<GridPos> cells)
-    {
+    private void getCells(@NotNull GridColumn col, @NotNull List<GridPos> cells) {
         if (col.getChildren() != null) {
             // Get cells for all leafs
             for (int i = 0; i < columns.size(); i++) {
@@ -4618,15 +4550,14 @@ public abstract class LightGrid extends Canvas {
         }
     }
 
-    private void getCells(int row, List<GridPos> cells)
-    {
+    private void getCells(int row, @NotNull List<GridPos> cells) {
         for (int i = 0; i < columns.size(); i++) {
             cells.add(new GridPos(i, row));
         }
     }
 
-    private List<GridPos> getAllCells()
-    {
+    @NotNull
+    private List<GridPos> getAllCells() {
         int itemCount = getItemCount();
         int columnCount = columns.size();
         List<GridPos> cells = new ArrayList<>(itemCount * columnCount);
@@ -4639,16 +4570,14 @@ public abstract class LightGrid extends Canvas {
         return cells;
     }
 
-    private List<GridPos> getCells(int row)
-    {
+    @NotNull
+    private List<GridPos> getCells(int row) {
         List<GridPos> cells = new ArrayList<>();
         getCells(row, cells);
         return cells;
     }
 
-
-    private void getCells(int startRow, int endRow, List<GridPos> cells)
-    {
+    private void getCells(int startRow, int endRow, @NotNull List<GridPos> cells) {
         boolean descending = (startRow < endRow);
 
         int iterItem = endRow;
@@ -4670,8 +4599,8 @@ public abstract class LightGrid extends Canvas {
      * Returns a point whose x and y values are the to and from column indexes of the new selection
      * range inclusive of all spanned columns.
      */
-    private Point getSelectionRange(int fromItem, GridColumn fromColumn, int toItem, GridColumn toColumn)
-    {
+    @NotNull
+    private Point getSelectionRange(int fromItem, @NotNull GridColumn fromColumn, int toItem, @NotNull GridColumn toColumn) {
         if (indexOf(fromColumn) > indexOf(toColumn)) {
             GridColumn temp = fromColumn;
             fromColumn = toColumn;
@@ -4716,8 +4645,7 @@ public abstract class LightGrid extends Canvas {
      * Returns a point whose x and y value are the to and from column indexes of the new selection
      * range inclusive of all spanned columns.
      */
-    private Point getRowSelectionRange(GridColumn fromColumn, GridColumn toColumn)
-    {
+    private Point getRowSelectionRange(GridColumn fromColumn, GridColumn toColumn) {
         int newFrom = fromColumn.getIndex();
         int newTo = toColumn.getIndex();
         return new Point(newFrom, newTo);
@@ -4729,8 +4657,7 @@ public abstract class LightGrid extends Canvas {
      *
      * @param cell cell
      */
-    private boolean isValidCell(GridPos cell)
-    {
+    private boolean isValidCell(@NotNull GridPos cell) {
         if (cell.col < 0 || cell.col >= columns.size())
             return false;
 
@@ -4744,8 +4671,7 @@ public abstract class LightGrid extends Canvas {
 
 
     @Override
-    public void setFont(Font font)
-    {
+    public void setFont(Font font) {
         super.setFont(font);
 
         GC sizingGC = new GC(this);
@@ -4792,6 +4718,9 @@ public abstract class LightGrid extends Canvas {
         }
         IGridRow gridRow = gridRows[row];
         String toolTip = getContentProvider().getCellToolTip(col, gridRow);
+        if (toolTip == null) {
+            return null;
+        }
         if (toolTip.length() > MAX_TOOLTIP_LENGTH) {
             toolTip = toolTip.substring(0, MAX_TOOLTIP_LENGTH) + "...";
         }
@@ -4824,6 +4753,7 @@ public abstract class LightGrid extends Canvas {
         }
     }
 
+    @NotNull
     public Rectangle getCellBounds(int columnIndex, int rowIndex) {
         if (!isShown(rowIndex))
             return new Rectangle(-1000, -1000, 0, 0);
@@ -4831,10 +4761,23 @@ public abstract class LightGrid extends Canvas {
         GridColumn column = getColumn(columnIndex);
         Point origin = getOrigin(column, rowIndex);
 
-        if (origin.x < 0 && isRowHeaderVisible())
+        if (origin.x < 0 && isRowHeaderVisible() && !rowHeaderOnRight)
             return new Rectangle(-1000, -1000, 0, 0);
 
-        return new Rectangle(origin.x, origin.y, column.getWidth(), getItemHeight());
+        return clipToDataArea(new Rectangle(origin.x, origin.y, column.getWidth(), getItemHeight()), column.isPinned());
+    }
+
+    @NotNull
+    private Rectangle clipToDataArea(@NotNull Rectangle bounds, boolean pinned) {
+        if (hasTrailingRowHeader()) {
+            int end = Math.min(bounds.x + bounds.width, getRowHeaderX());
+            bounds.x = Math.max(pinned ? 0 : getPinnedColumnsWidth(), bounds.x);
+            if (end <= bounds.x) {
+                return new Rectangle(-1000, -1000, 0, 0);
+            }
+            bounds.width = end - bounds.x;
+        }
+        return bounds;
     }
 
     void setDefaultBackground(GC gc) {
@@ -4844,8 +4787,7 @@ public abstract class LightGrid extends Canvas {
         }
     }
 
-    private void drawEmptyColumnHeader(GC gc, int x, int y, int width, int height)
-    {
+    private void drawEmptyColumnHeader(GC gc, int x, int y, int width, int height) {
         gc.setBackground(getLabelProvider().getHeaderBackground(null, false));
 
         gc.fillRectangle(
@@ -4855,19 +4797,15 @@ public abstract class LightGrid extends Canvas {
             height + 1);
     }
 
-    private void drawEmptyRowHeader(GC gc, int x, int y, int width, int height)
-    {
+    private void drawEmptyRowHeader(GC gc, int x, int y, int width, int height) {
         gc.setBackground(getLabelProvider().getHeaderBackground(null, false));
 
         gc.fillRectangle(x, y, width, height + 1);
 
         gc.setForeground(getLabelProvider().getHeaderBorder(null));
 
-        gc.drawLine(
-            x + width - 1,
-            y,
-            x + width - 1,
-            y + height - 1);
+        int divider = getRowHeaderBorderX(x, width);
+        gc.drawLine(divider, y, divider, y + height - 1);
         gc.drawLine(
             x,
             y + height - 1,
@@ -4891,16 +4829,13 @@ public abstract class LightGrid extends Canvas {
         gc.fillRectangle(
             x,
             y,
-            width - 1,
+            rowHeaderOnRight ? width : width - 1,
             height + 1);
 
         gc.setForeground(getLabelProvider().getHeaderBorder(null));
 
-        gc.drawLine(
-            x + width - 1,
-            y,
-            x + width - 1,
-            y + height);
+        int divider = getRowHeaderBorderX(x, width);
+        gc.drawLine(divider, y, divider, y + height);
 
         gc.drawLine(
             x,
@@ -4908,7 +4843,7 @@ public abstract class LightGrid extends Canvas {
             x + width,
             y + height - 1);
 
-        paintTopLeftCellCustom(gc, y);
+        paintTopLeftCellCustom(gc, x, y);
 
         {
             int xPos = x + width - GridColumnRenderer.ARROW_MARGIN;
@@ -4939,15 +4874,20 @@ public abstract class LightGrid extends Canvas {
         }
     }
 
+    /** Override to paint corner content relative to either row header position. */
+    protected void paintTopLeftCellCustom(@NotNull GC gc, int x, int y) {
+        if (!rowHeaderOnRight) {
+            paintTopLeftCellCustom(gc, y);
+        }
+    }
+
     protected void paintTopLeftCellCustom(GC gc, int y) {
     }
 
     /////////////////////////////////////////////////////////////////////////////////
     // DnD
-    /////////////////////////////////////////////////////////////////////////////////
 
-    private void addDragAndDropSupport()
-    {
+    private void addDragAndDropSupport() {
         final int operations = DND.DROP_MOVE | DND.DROP_COPY;// | DND.DROP_MOVE | DND.DROP_LINK | DND.DROP_DEFAULT;
 
         final DragSource source = new DragSource(this, operations);
@@ -4956,20 +4896,42 @@ public abstract class LightGrid extends Canvas {
 
             private Image dragImage;
             private long lastDragEndTime;
+            private String rowDragText;
 
             @Override
             public void dragStart(DragSourceEvent event) {
                 if (lastDragEndTime > 0 && System.currentTimeMillis() - lastDragEndTime < 100) {
                     event.doit = false;
                 } else {
-                    Rectangle columnBounds;
+                    Rectangle columnBounds = null;
+                    // Cell drags populate TextTransfer only (payload built in dragSetData).
                     if (headerColumnDragStarted && hoveringColumn != null) {
                         draggingColumn = hoveringColumn;
-                        columnBounds = hoveringColumn.getBounds();
+                        columnBounds = clipToDataArea(hoveringColumn.getBounds(), hoveringColumn.isPinned());
                     } else if (rowHeaderDragStarted && hoveringRow != null) {
                         draggingRow = hoveringRow;
-                        int rowFromTop = hoveringRow - getTopIndex();
-                        columnBounds = new Rectangle(0, rowFromTop * getItemHeight(), getRowHeaderWidth(), getItemHeight());
+                        rowDragText = getRowDragText();
+                        if (rowDragText.isEmpty()) {
+                            draggingRow = null;
+                            rowDragText = null;
+                            event.doit = false;
+                            return;
+                        }
+                        int height = getItemHeight();
+                        int y = (columnHeadersVisible ? headerHeight : 0) + (hoveringRow - getTopIndex()) * (height + 1);
+                        Rectangle area = getClientArea();
+                        int x = getRowHeaderX();
+                        columnBounds = new Rectangle(x, y, Math.min(rowHeaderWidth, area.width - x), Math.min(height, area.height - y));
+                    } else if (cellSelectionDragStarted) {
+                        List<GridCell> selected = getCellSelection();
+                        if (selected.isEmpty() || !getContentProvider().canStartCellSelectionDrag(selected)) {
+                            event.doit = false;
+                            cellSelectionDragStarted = false;
+                            return;
+                        }
+                        // No drag image: a single-cell snapshot is misleading for multi-cell selections
+                        event.image = null;
+                        return;
                     } else {
                         event.doit = false;
                         return;
@@ -4979,11 +4941,15 @@ public abstract class LightGrid extends Canvas {
                         dragImage = null;
                     }
                     GC gc = new GC(LightGrid.this);
-                    dragImage = new Image(Display.getCurrent(), columnBounds.width, columnBounds.height);
-                    gc.copyArea(
+                    int imageWidth = Math.max(columnBounds.width, 1);
+                    int imageHeight = Math.max(columnBounds.height, 1);
+                    dragImage = new Image(Display.getCurrent(), imageWidth, imageHeight);
+                    if (columnBounds.width > 0 && columnBounds.height > 0) {
+                        gc.copyArea(
                             dragImage,
                             columnBounds.x,
                             columnBounds.y);
+                    }
                     event.image = dragImage;
                     gc.dispose();
                 }
@@ -5007,7 +4973,7 @@ public abstract class LightGrid extends Canvas {
                         if (selectedColumns.size() > 1 && !isDragSingleColumn()) {
                             StringBuilder text = new StringBuilder();
                             for (GridColumn column : selectedColumns) {
-                                if (text.length() > 0) text.append(", ");
+                                if (!text.isEmpty()) text.append(", ");
                                 text.append(getLabelProvider().getText(column));
                             }
                             event.data = text.toString();
@@ -5027,35 +4993,30 @@ public abstract class LightGrid extends Canvas {
                         }
                         event.data = elements;
                     } else if (TextTransfer.getInstance().isSupportedType(event.dataType)) {
-                        List<GridColumn> columns = selectedColumns;
-                        if (columns.isEmpty()) {
-                            columns = LightGrid.this.columns;
+                        event.data = rowDragText;
+                    }
+                } else if (cellSelectionDragStarted) {
+                    if (TextTransfer.getInstance().isSupportedType(event.dataType)) {
+                        String text = getContentProvider().getCellSelectionDragText(getCellSelection());
+                        if (CommonUtils.isEmpty(text)) {
+                            event.doit = false;
+                        } else {
+                            event.data = text;
                         }
-                        Set<Integer> rows = selectedRows.keySet();
-                        if (rows.isEmpty()) {
-                            rows = Collections.singleton(draggingRow);
-                        }
-
-                        StringBuilder text = new StringBuilder();
-                        for (Integer row : rows) {
-                            if (text.length() > 0) text.append("\n");
-                            for (int i = 0; i < columns.size(); i++) {
-                                GridColumn column = columns.get(i);
-                                Object cellText = getContentProvider().
-                                    getCellValue(column, getRow(row), true);
-
-                                if (i > 0) text.append(", ");
-                                text.append(cellText);
-                            }
-                        }
-                        event.data = text.toString();
+                    } else {
+                        event.doit = false;
                     }
                 }
             }
+            
             @Override
             public void dragFinished(DragSourceEvent event) {
                 draggingColumn = null;
                 draggingRow = null;
+                rowDragText = null;
+                headerColumnDragStarted = false;
+                rowHeaderDragStarted = false;
+                cellSelectionDragStarted = false;
                 if (dragImage != null) {
                     UIUtils.dispose(dragImage);
                     dragImage = null;
@@ -5068,32 +5029,27 @@ public abstract class LightGrid extends Canvas {
         dropTarget.setTransfer(GridColumnTransfer.INSTANCE, TextTransfer.getInstance());
         dropTarget.addDropListener(new DropTargetListener() {
             @Override
-            public void dragEnter(DropTargetEvent event)
-            {
+            public void dragEnter(DropTargetEvent event) {
                 handleDragEvent(event);
             }
 
             @Override
-            public void dragLeave(DropTargetEvent event)
-            {
+            public void dragLeave(DropTargetEvent event) {
                 handleDragEvent(event);
             }
 
             @Override
-            public void dragOperationChanged(DropTargetEvent event)
-            {
+            public void dragOperationChanged(DropTargetEvent event) {
                 handleDragEvent(event);
             }
 
             @Override
-            public void dragOver(DropTargetEvent event)
-            {
+            public void dragOver(DropTargetEvent event) {
                 handleDragEvent(event);
             }
 
             @Override
-            public void drop(DropTargetEvent event)
-            {
+            public void drop(DropTargetEvent event) {
                 handleDragEvent(event);
                 if (event.detail == DND.DROP_MOVE) {
                     moveColumns(event);
@@ -5101,13 +5057,11 @@ public abstract class LightGrid extends Canvas {
             }
 
             @Override
-            public void dropAccept(DropTargetEvent event)
-            {
+            public void dropAccept(DropTargetEvent event) {
                 handleDragEvent(event);
             }
 
-            private void handleDragEvent(DropTargetEvent event)
-            {
+            private void handleDragEvent(DropTargetEvent event) {
                 if (!isDropSupported(event)) {
                     event.detail = DND.DROP_NONE;
                 } else {
@@ -5133,28 +5087,51 @@ public abstract class LightGrid extends Canvas {
                 return getColumn(dragPoint);
             }
 
-            private void moveColumns(DropTargetEvent event)
-            {
+            private void moveColumns(DropTargetEvent event) {
                 GridColumn overColumn = getOverColumn(event);
                 if (overColumn == null || draggingColumn == null || draggingColumn == overColumn) {
                     return;
                 }
-                IGridController gridController = getGridController();
-                if (gridController != null) {
-                    IGridController.DropLocation location;// = IGridController.DropLocation.SWAP;
+                IGridController.DropLocation location;// = IGridController.DropLocation.SWAP;
 
-                    Point dropPoint = getDisplay().map(null, LightGrid.this, new Point(event.x, event.y));
-                    Rectangle columnBounds = overColumn.getBounds();
-                    if (dropPoint.x > columnBounds.x + columnBounds.width / 2) {
-                        location = IGridController.DropLocation.DROP_AFTER;
-                    } else {
-                        location = IGridController.DropLocation.DROP_BEFORE;
-                    }
-                    gridController.moveColumn(draggingColumn.getElement(), overColumn.getElement(), location);
+                Point dropPoint = getDisplay().map(null, LightGrid.this, new Point(event.x, event.y));
+                Rectangle columnBounds = overColumn.getBounds();
+                if (dropPoint.x > columnBounds.x + columnBounds.width / 2) {
+                    location = IGridController.DropLocation.DROP_AFTER;
+                } else {
+                    location = IGridController.DropLocation.DROP_BEFORE;
                 }
+                getGridController().moveColumn(draggingColumn.getElement(), overColumn.getElement(), location);
+
                 draggingColumn = null;
             }
         });
+    }
+
+    @NotNull
+    private String getRowDragText() {
+        List<GridColumn> columns = selectedColumns;
+        if (columns.isEmpty()) {
+            columns = this.columns;
+        }
+        Set<Integer> rows = new TreeSet<>(selectedRows.keySet());
+        if (rows.isEmpty()) {
+            rows.add(draggingRow);
+        }
+
+        StringBuilder text = new StringBuilder();
+        for (Integer row : rows) {
+            if (!text.isEmpty()) text.append("\n");
+            for (int i = 0; i < columns.size(); i++) {
+                GridColumn column = columns.get(i);
+                Object cellText = getContentProvider().
+                    getCellValue(column, gridRows[row], true);
+
+                if (i > 0) text.append(", ");
+                text.append(cellText);
+            }
+        }
+        return text.toString();
     }
 
     private boolean isDragSingleColumn() {
@@ -5186,7 +5163,4 @@ public abstract class LightGrid extends Canvas {
 
     }
 
-
 }
-
-

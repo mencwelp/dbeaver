@@ -1,6 +1,6 @@
 /*
  * DBeaver - Universal Database Manager
- * Copyright (C) 2010-2024 DBeaver Corp and others
+ * Copyright (C) 2010-2026 DBeaver Corp and others
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -21,6 +21,7 @@ import org.jkiss.code.Nullable;
 import org.jkiss.dbeaver.model.DBPIdentifierCase;
 import org.jkiss.dbeaver.model.DBPKeywordType;
 import org.jkiss.dbeaver.model.sql.SQLConstants;
+import org.jkiss.dbeaver.model.sql.SQLDialectFeatures;
 import org.jkiss.dbeaver.model.sql.SQLDialectRelational;
 import org.jkiss.dbeaver.model.sql.SQLStateType;
 import org.jkiss.dbeaver.model.struct.DBSTypedObject;
@@ -120,8 +121,9 @@ public class BasicSQLDialect extends AbstractSQLDialect implements SQLDialectRel
     }
 
     @NotNull
-    public GlobalVariableInfo[] getGlobalVariables() {
-        return GlobalVariableInfo.EMPTY_ARRAY;
+    @Override
+    public SQLDialectFeatures getDialectFeatures() {
+        return SQLDialectFeatures.Default.getInstance();
     }
 
     @NotNull
@@ -222,7 +224,7 @@ public class BasicSQLDialect extends AbstractSQLDialect implements SQLDialectRel
 
     @NotNull
     @Override
-    public String unEscapeString(String string) {
+    public String unEscapeString(@Nullable String string) {
         return CommonUtils.notEmpty(string).replace("''", "'");
     }
 

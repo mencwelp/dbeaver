@@ -19,13 +19,14 @@ package org.jkiss.dbeaver.utils;
 
 import org.eclipse.core.internal.runtime.AdapterManager;
 import org.eclipse.core.runtime.*;
+import org.eclipse.osgi.service.datalocation.Location;
 import org.jkiss.code.NotNull;
 import org.jkiss.code.Nullable;
 import org.jkiss.dbeaver.DBException;
 import org.jkiss.dbeaver.Log;
 import org.jkiss.dbeaver.ModelPreferences;
-import org.jkiss.dbeaver.bundle.ModelActivator;
 import org.jkiss.dbeaver.model.app.DBPWorkspace;
+import org.jkiss.dbeaver.model.exec.DBCDriverLicenseException;
 import org.jkiss.dbeaver.model.impl.app.ApplicationDescriptor;
 import org.jkiss.dbeaver.model.impl.app.ApplicationRegistry;
 import org.jkiss.dbeaver.runtime.DBWorkbench;
@@ -34,6 +35,7 @@ import org.jkiss.utils.Base64;
 import org.jkiss.utils.CommonUtils;
 import org.jkiss.utils.StandardConstants;
 import org.osgi.framework.Bundle;
+import org.osgi.framework.FrameworkUtil;
 import org.osgi.framework.Version;
 
 import java.io.*;
@@ -42,6 +44,7 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.net.URL;
 import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -57,7 +60,6 @@ import java.text.SimpleDateFormat;
 import java.util.*;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import java.util.stream.Collectors;
 
 /**
  * General non-ui utility methods
@@ -76,7 +78,8 @@ public class GeneralUtils {
     public static final String DEFAULT_TIMESTAMP_PATTERN = "yyyyMMddHHmm";
     public static final String DEFAULT_DATE_PATTERN = "yyyyMMdd";
     public static final String DEFAULT_TIME_PATTERN = "HHmmss";
-    public static final String RESOURCE_NAME_FORBIDDEN_SYMBOLS_REGEX = "(?U)[^/:'\"\\\\<>|?*]+";
+    public static final char[] RESOURCE_NAME_FORBIDDEN_SYMBOLS = { '/', '\\', ':', '"', '\'', '<', '>', '|', '?', '*' };
+    //public static final String RESOURCE_NAME_FORBIDDEN_SYMBOLS = "/\\:\"'<>|?*";
 
     public static final String[] byteToHex = new String[256];
     public static final char[] nibbleToHex = {'0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F'};
@@ -101,6 +104,14 @@ public class GeneralUtils {
 
     private static final Pattern VAR_PATTERN = Pattern.compile(
         "(\\$\\{([\\w\\.\\-]+)(\\:[^\\$\\{\\}]+)?\\})", Pattern.CASE_INSENSITIVE);
+
+    private static final int MAX_EMAIL_LENGTH = 254;
+    private static final int MAX_EMAIL_LOCAL_PART_LENGTH = 64;
+    private static final String EMAIL_LOCAL_PART = "[a-zA-Z0-9!#$%&'*+/=?^_`{|}~-]+";
+    private static final String EMAIL_DOMAIN_LABEL = "[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?";
+    private static final Pattern EMAIL_PATTERN = Pattern.compile(
+        EMAIL_LOCAL_PART + "(?:\\." + EMAIL_LOCAL_PART + ")*@" + EMAIL_DOMAIN_LABEL + "(?:\\." + EMAIL_DOMAIN_LABEL + ")+"
+    );
 
     /**
      * Default encoding (UTF-8)
@@ -313,6 +324,12 @@ public class GeneralUtils {
     }
 
     @NotNull
+    public static String getProductUserAgent() {
+        return getProductName() + " (" + System.getProperty(StandardConstants.ENV_OS_NAME) + "; "
+            + Platform.getOS() + "; " + Platform.getOSArch() + ")";
+    }
+
+    @NotNull
     public static Version getProductVersion() {
         ApplicationDescriptor application = ApplicationRegistry.getInstance().getApplication();
         if (application != null) {
@@ -320,9 +337,61 @@ public class GeneralUtils {
         }
         final IProduct product = Platform.getProduct();
         if (product == null) {
-            return ModelActivator.getInstance().getBundle().getVersion();
+            return FrameworkUtil.getBundle(GeneralUtils.class).getVersion();
         }
         return product.getDefiningBundle().getVersion();
+    }
+
+    /**
+     * Returns the installed product patch number from the packaging marker, or zero if unavailable.
+     */
+    public static int getProductPatchNumber() {
+        Location installLocation = Platform.getInstallLocation();
+        URL installURL = installLocation == null ? null : installLocation.getURL();
+        if (installURL == null) {
+            return 0;
+        }
+        var properties = readProductProperties(installURL);
+        if (properties == null) {
+            return 0;
+        }
+        var packagedVersion = properties.getProperty("version");
+        if (packagedVersion == null) {
+            return 0;
+        }
+        try {
+            var bundleVersion = getProductVersion();
+            var version = new Version(packagedVersion.trim());
+            if (version.getMajor() != bundleVersion.getMajor()
+                || version.getMinor() != bundleVersion.getMinor()
+                || version.getMicro() != bundleVersion.getMicro()) {
+                return 0;
+            }
+            return Math.max(0, Integer.parseInt(version.getQualifier()));
+        } catch (IllegalArgumentException e) {
+            return 0;
+        }
+    }
+
+    /**
+     * Reads the packaging marker at a file install location, accepting Equinox URLs with unescaped spaces.
+     */
+    @Nullable
+    private static Properties readProductProperties(@NotNull URL installURL) {
+        try {
+            var eclipseProduct = RuntimeUtils.getLocalPathFromURL(installURL).resolve(".eclipseproduct");
+            if (!Files.exists(eclipseProduct)) {
+                return null;
+            }
+            var properties = new Properties();
+            try (InputStream input = Files.newInputStream(eclipseProduct)) {
+                properties.load(input);
+            }
+            return properties;
+        } catch (Exception e) {
+            log.debug("Error reading installed product patch number", e);
+            return null;
+        }
     }
 
     @NotNull
@@ -447,7 +516,14 @@ public class GeneralUtils {
     }
 
     public static boolean isWhitespaceExt(char c) {
-        return c <= ' ' || c == 0x160;
+        // 0xA0 is a non-breaking space (decimal 160)
+        return c <= ' ' || c == 0xA0;
+    }
+
+    public static boolean isValidEmail(@NotNull String email) {
+        return email.length() <= MAX_EMAIL_LENGTH
+            && email.indexOf('@') <= MAX_EMAIL_LOCAL_PART_LENGTH
+            && EMAIL_PATTERN.matcher(email).matches();
     }
 
     @NotNull
@@ -709,14 +785,13 @@ public class GeneralUtils {
                     getExceptionMessage(ex),
                     ex);
             } else {
-                // Pass null exception to avoid dups in error message.
-                // Real exception stacktrace will be passed in the root cause
+                // keep license errors available to the UI; other wrappers would duplicate the cause details
                 return new MultiStatus(
                     ModelPreferences.PLUGIN_ID,
                     0,
                     new IStatus[]{makeExceptionStatus(severity, cause, true)},
                     getExceptionMessage(ex),
-                    !nested ? null : ex);
+                    nested || ex instanceof DBCDriverLicenseException ? ex : null);
             }
         }
     }
@@ -960,6 +1035,8 @@ public class GeneralUtils {
 
     /**
      * Validates the resource name unconditionally.
+     * Throws an error if resource name starts or ends with a dot or
+     * contains any of RESOURCE_NAME_FORBIDDEN_SYMBOLS characters.
      *
      * @param name resource name to validate
      * @throws DBException if resource name is invalid
@@ -971,13 +1048,13 @@ public class GeneralUtils {
         if (name.endsWith(".")) {
             throw new DBException("Resource name '" + name + "' can't end with dot");
         }
-
-        String forbiddenSymbols = name.replaceAll(RESOURCE_NAME_FORBIDDEN_SYMBOLS_REGEX, "");
-        if (CommonUtils.isNotEmpty(forbiddenSymbols)) {
-            String forbiddenExplain = forbiddenSymbols.chars()
-                .mapToObj(c -> Character.toString((char) c))
-                .collect(Collectors.joining(" "));
-            throw new DBException("Resource name '" + name + "' contains illegal characters:  " + forbiddenExplain);
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            for (char fc : RESOURCE_NAME_FORBIDDEN_SYMBOLS) {
+                if (c == fc) {
+                    throw new DBException("Resource name '" + name + "' contains illegal character [" + c + "]");
+                }
+            }
         }
     }
 

@@ -46,6 +46,7 @@ import org.jkiss.utils.ArrayUtils;
 import org.jkiss.utils.CommonUtils;
 
 import java.util.*;
+import java.util.function.Function;
 import java.util.stream.Stream;
 
 /**
@@ -109,10 +110,27 @@ public final class DBStructUtils {
         @NotNull Map<String, Object> options,
         boolean addComments
     ) throws DBException {
+        Object filter = options.get(DBPScriptObject.OPTION_DDL_OBJECT_FILTER);
+        return generateTableDDL(monitor, table, options, addComments, filter instanceof DBSObjectDDLFilter ddlFilter ? ddlFilter : null);
+    }
+
+    @NotNull
+    public static String generateTableDDL(
+        @NotNull DBRProgressMonitor monitor,
+        @NotNull DBSEntity table,
+        @NotNull Map<String, Object> options,
+        boolean addComments,
+        @Nullable DBSObjectDDLFilter filter
+    ) throws DBException {
+        if (filter != null && !filter.includeObject(monitor, table)) {
+            return "";
+        }
         final DBERegistry editorsRegistry = DBWorkbench.getPlatform().getEditorsRegistry();
         final SQLObjectEditor<?, ?> entityEditor = editorsRegistry.getObjectManager(table.getClass(), SQLObjectEditor.class);
         if (entityEditor instanceof SQLTableManager tableManager) {
-            DBEPersistAction[] ddlActions = tableManager.getTableDDL(monitor, table, options);
+            DBEPersistAction[] ddlActions = filter == null
+                ? tableManager.getTableDDL(monitor, table, options)
+                : tableManager.getTableDDL(monitor, table, options, filter);
             return SQLUtils.generateScript(table.getDataSource(), ddlActions, addComments);
         }
         log.debug("Table editor not found for " + table.getClass().getName());
@@ -138,38 +156,75 @@ public final class DBStructUtils {
         return SQLUtils.generateCommentLine(object.getDataSource(), "Can't generate DDL: object editor not found for " + object.getClass().getName());
     }
 
+    @NotNull
     public static String getTableDDL(
         @NotNull DBRProgressMonitor monitor,
         @NotNull DBSEntity table,
-        Map<String, Object> options,
+        @NotNull Map<String, Object> options,
         boolean addComments
     ) throws DBException {
+        return getTableDDL(monitor, table, options, addComments, null);
+    }
+
+    @NotNull
+    public static String getTableDDL(
+        @NotNull DBRProgressMonitor monitor,
+        @NotNull DBSEntity table,
+        @NotNull Map<String, Object> options,
+        boolean addComments,
+        @Nullable DBSObjectDDLFilter filter
+    ) throws DBException {
+        if (filter != null && !filter.includeObject(monitor, table)) {
+            return "";
+        }
+        // Scope controls the object being requested; native definitions retain their database-specific clauses.
         if (table instanceof DBPScriptObject scriptObject) {
+            if (filter != null) {
+                options = new HashMap<>(options);
+                options.put(DBPScriptObject.OPTION_DDL_OBJECT_FILTER, filter);
+            }
             String definitionText = scriptObject.getObjectDefinitionText(monitor, options);
             if (!CommonUtils.isEmpty(definitionText)) {
                 return definitionText;
             }
         }
-        return generateTableDDL(monitor, table, options, addComments);
+        return generateTableDDL(monitor, table, options, addComments, filter);
     }
 
     public static <T extends DBSEntity> void generateTableListDDL(
         @NotNull DBRProgressMonitor monitor,
         @NotNull StringBuilder sql,
         @NotNull Collection<T> tablesOrViews,
-        Map<String, Object> options,
+        @NotNull Map<String, Object> options,
         boolean addComments
+    ) throws DBException {
+        generateTableListDDL(monitor, sql, tablesOrViews, options, addComments, null);
+    }
+
+    public static <T extends DBSEntity> void generateTableListDDL(
+        @NotNull DBRProgressMonitor monitor,
+        @NotNull StringBuilder sql,
+        @NotNull Collection<T> tablesOrViews,
+        @NotNull Map<String, Object> options,
+        boolean addComments,
+        @Nullable DBSObjectDDLFilter filter
     ) throws DBException {
         List<T> goodTableList = new ArrayList<>();
         List<T> cycleTableList = new ArrayList<>();
         List<T> viewList = new ArrayList<>();
 
-        DBStructUtils.sortTableList(monitor, tablesOrViews, goodTableList, cycleTableList, viewList);
+        List<T> includedTables = new ArrayList<>();
+        for (T table : tablesOrViews) {
+            if (filter == null || filter.includeObject(monitor, table)) {
+                includedTables.add(table);
+            }
+        }
+        DBStructUtils.sortTableList(monitor, includedTables, goodTableList, cycleTableList, viewList);
 
         // Good tables: generate full DDL
         for (T table : goodTableList) {
             sql.append(getObjectNameComment(table, ModelMessages.struct_utils_object_ddl_definition));
-            addDDLLine(sql, DBStructUtils.getTableDDL(monitor, table, options, addComments));
+            addDDLLine(sql, DBStructUtils.getTableDDL(monitor, table, options, addComments, filter));
         }
         {
             // Cycle tables: generate CREATE TABLE and CREATE FOREIGN KEY separately
@@ -189,34 +244,34 @@ public final class DBStructUtils {
             if (!CommonUtils.getOption(options, DBPScriptObject.OPTION_DDL_SEPARATE_FOREIGN_KEYS_STATEMENTS, true)) {
                 for (T table : goodCycleTableList) {
                     sql.append(getObjectNameComment(table, ModelMessages.struct_utils_object_ddl_definition));
-                    addDDLLine(sql, DBStructUtils.getTableDDL(monitor, table, options, addComments));
+                    addDDLLine(sql, DBStructUtils.getTableDDL(monitor, table, options, addComments, filter));
                 }
             } else {
                 Map<String, Object> optionsNoFK = new HashMap<>(options);
                 optionsNoFK.put(DBPScriptObject.OPTION_DDL_SKIP_FOREIGN_KEYS, true);
                 for (T table : goodCycleTableList) {
                     sql.append(getObjectNameComment(table, ModelMessages.struct_utils_object_ddl_definition));
-                    addDDLLine(sql, DBStructUtils.getTableDDL(monitor, table, optionsNoFK, addComments));
+                    addDDLLine(sql, DBStructUtils.getTableDDL(monitor, table, optionsNoFK, addComments, filter));
                 }
                 Map<String, Object> optionsOnlyFK = new HashMap<>(options);
                 optionsOnlyFK.put(DBPScriptObject.OPTION_DDL_ONLY_FOREIGN_KEYS, true);
                 for (T table : goodCycleTableList) {
                     sql.append(getObjectNameComment(table, ModelMessages.struct_utils_object_ddl_foreign_keys));
-                    addDDLLine(sql, DBStructUtils.getTableDDL(monitor, table, optionsOnlyFK, addComments));
+                    addDDLLine(sql, DBStructUtils.getTableDDL(monitor, table, optionsOnlyFK, addComments, filter));
                 }
             }
 
             // the rest - tables which can't split their DDL
             for (T table : cycleTableList) {
                 sql.append(getObjectNameComment(table, ModelMessages.struct_utils_object_ddl_definition));
-                addDDLLine(sql, DBStructUtils.getTableDDL(monitor, table, options, addComments));
+                addDDLLine(sql, DBStructUtils.getTableDDL(monitor, table, options, addComments, filter));
             }
         }
         // Views: generate them after all tables.
         // TODO: find view dependencies and generate them in right order
         for (T table : viewList) {
             String objectNameComment = getObjectNameComment(table, ModelMessages.struct_utils_object_ddl_source);
-            String tableDDL = DBStructUtils.getTableDDL(monitor, table, options, addComments);
+            String tableDDL = DBStructUtils.getTableDDL(monitor, table, options, addComments, filter);
             if (!tableDDL.startsWith(objectNameComment)) {
                 sql.append(objectNameComment);
             }
@@ -684,6 +739,116 @@ public final class DBStructUtils {
             log.debug("Error reading foreign key associations for column: " + column.getName(), e);
             return false;
         }
+    }
+
+    @NotNull
+    public static List<DBSEntityAssociation> readReferences(
+        @NotNull DBRProgressMonitor monitor,
+        @NotNull DBSEntity singleSource,
+        @NotNull Function<DBSEntityAttribute, DBDAttributeBinding> attributeBindingFunction
+    ) throws DBException {
+        List<DBSEntityAssociation> references = new ArrayList<>();
+        monitor.beginTask("Read references", 1);
+        Collection<? extends DBSEntityAssociation> refs = DBVUtils.getAllReferences(monitor, singleSource);
+        {
+            monitor.beginTask("Check references", refs.size());
+            for (DBSEntityAssociation ref : refs) {
+                if (monitor.isCanceled()) {
+                    return references;
+                }
+                monitor.subTask("Check references " + ref.getName());
+                boolean allMatch = true;
+                DBSEntityConstraint ownConstraint = ref.getReferencedConstraint();
+                if (ownConstraint instanceof DBSEntityReferrer) {
+                    List<? extends DBSEntityAttributeRef> attributeReferences = ((DBSEntityReferrer) ownConstraint).getAttributeReferences(
+                        monitor);
+                    if (attributeReferences != null) {
+                        for (DBSEntityAttributeRef ownAttrRef : attributeReferences) {
+                            if (attributeBindingFunction.apply(ownAttrRef.getAttribute()) == null) {
+                                // Attribute is not in the list - skip this association
+                                allMatch = false;
+                                break;
+                            }
+                        }
+                    } else {
+                        allMatch = false;
+                    }
+                }
+                if (allMatch) {
+                    references.add(ref);
+                }
+                monitor.worked(1);
+            }
+        }
+        monitor.done();
+        return references;
+    }
+
+    @NotNull
+    public static List<DBSEntityAssociation> readAssociations(
+        @NotNull DBRProgressMonitor monitor,
+        @NotNull DBSEntity singleSource,
+        @NotNull Function<DBSEntityAttribute, DBDAttributeBinding> attributeBindingFunction
+    ) throws DBException {
+        List<DBSEntityAssociation> associations = new ArrayList<>();
+        monitor.beginTask("Read associations", 1);
+        Collection<? extends DBSEntityAssociation> fks = singleSource.getAssociations(monitor);
+        if (fks != null) {
+            monitor.beginTask("Check associations", fks.size());
+            for (DBSEntityAssociation fk : fks) {
+                if (monitor.isCanceled()) {
+                    return associations;
+                }
+                monitor.subTask("Check association " + fk.getName());
+                boolean allMatch = true;
+                if (fk instanceof DBSEntityReferrer && fk.getReferencedConstraint() != null) {
+                    for (DBSEntityAttributeRef ownAttr : ((DBSEntityReferrer) fk).getAttributeReferences(monitor)) {
+                        if (attributeBindingFunction.apply(ownAttr.getAttribute()) == null) {
+                            // Attribute is not in the list - skip this association
+                            allMatch = false;
+                            break;
+                        }
+                    }
+                }
+                if (allMatch) {
+                    associations.add(fk);
+                }
+                monitor.worked(1);
+            }
+        }
+        monitor.done();
+        return associations;
+    }
+
+    @NotNull
+    public static DBSEntityAssociation findForwardAssociationByName(
+        @NotNull DBRProgressMonitor monitor,
+        @NotNull DBSEntity sourceEntity,
+        @NotNull String associationName
+    ) throws DBException {
+        Collection<? extends DBSEntityAssociation> foreignKeys = sourceEntity.getAssociations(monitor);
+        if (foreignKeys != null) {
+            for (DBSEntityAssociation foreignKey : foreignKeys) {
+                if (CommonUtils.equalObjects(associationName, foreignKey.getName())) {
+                    return foreignKey;
+                }
+            }
+        }
+        throw new DBException("Association '" + associationName + "' not found in entity [" + sourceEntity.getName() + "]");
+    }
+
+    @NotNull
+    public static DBSEntityAssociation findReverseAssociationByName(
+        @NotNull DBRProgressMonitor monitor,
+        @NotNull DBSEntity sourceEntity,
+        @NotNull String associationName
+    ) throws DBException {
+        for (DBSEntityAssociation reverseRef : DBVUtils.getAllReferences(monitor, sourceEntity)) {
+            if (CommonUtils.equalObjects(associationName, reverseRef.getName())) {
+                return reverseRef;
+            }
+        }
+        throw new DBException("Reverse reference '" + associationName + "' not found in entity [" + sourceEntity.getName() + "]");
     }
 
     private static boolean matchesColumnInRefs(

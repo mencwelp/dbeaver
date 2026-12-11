@@ -19,13 +19,16 @@ package org.jkiss.dbeaver.ui.controls;
 import org.eclipse.jface.dialogs.IDialogSettings;
 import org.eclipse.osgi.util.NLS;
 import org.eclipse.swt.SWT;
-import org.eclipse.swt.events.*;
+import org.eclipse.swt.events.MouseAdapter;
+import org.eclipse.swt.events.MouseEvent;
+import org.eclipse.swt.events.SelectionListener;
 import org.eclipse.swt.layout.GridData;
 import org.eclipse.swt.layout.GridLayout;
-import org.eclipse.swt.widgets.Button;
 import org.eclipse.swt.widgets.Combo;
 import org.eclipse.swt.widgets.Composite;
 import org.eclipse.swt.widgets.Label;
+import org.eclipse.swt.widgets.ToolBar;
+import org.eclipse.swt.widgets.ToolItem;
 import org.jkiss.code.NotNull;
 import org.jkiss.code.Nullable;
 import org.jkiss.dbeaver.DBException;
@@ -61,11 +64,14 @@ public abstract class ObjectContainerSelectorPanel extends Composite {
 
     private final DBPProject project;
     private final String selectorId;
+    private final String containerTitle;
+    private final String containerHint;
     private final Label containerIcon;
     private final Combo containerNameCombo;
 
     private final List<HistoryItem> historyItems = new ArrayList<>();
-    private final Button browseButton;
+    private final ToolItem browseButton;
+    private String containerHintOverride;
 
     private static class HistoryItem {
         private final String containerName;
@@ -103,6 +109,8 @@ public abstract class ObjectContainerSelectorPanel extends Composite {
 
         this.project = project;
         this.selectorId = selectorId;
+        this.containerTitle = containerTitle;
+        this.containerHint = containerHint;
 
         GridLayout layout = new GridLayout(4, false);
         layout.marginHeight = 0;
@@ -117,61 +125,68 @@ public abstract class ObjectContainerSelectorPanel extends Composite {
         containerNameCombo = new Combo(this, SWT.BORDER | SWT.DROP_DOWN | SWT.READ_ONLY);
         containerNameCombo.setLayoutData(new GridData(GridData.FILL_HORIZONTAL));
         containerNameCombo.setText("");
-        if (containerHint != null) {
-            UIUtils.addEmptyTextHint(containerNameCombo, text -> containerHint);
-        }
-        containerNameCombo.addSelectionListener(new SelectionAdapter() {
-            @Override
-            public void widgetSelected(SelectionEvent e) {
-                handleContainerChange();
-            }
-        });
+        UIUtils.addEmptyTextHint(containerNameCombo, text ->
+            containerHintOverride != null ? containerHintOverride : containerHint);
+        containerNameCombo.addSelectionListener(SelectionListener.widgetSelectedAdapter(e -> handleContainerChange()));
 
-        Runnable containerSelector = () -> {
-            if (project != null) {
-                DBNModel navigatorModel = project.getNavigatorModel();
-                assert navigatorModel != null;
-                DBNProject rootNode = navigatorModel.getRoot().getProjectNode(project);
-                assert rootNode != null;
-                DBNNode selectedNode = getSelectedNode();
-                DBNNode node = DBWorkbench.getPlatformUI().selectObject(
-                    getShell(),
-                    containerHint != null ? containerHint : containerTitle,
-                    rootNode.getDatabases(),
-                    selectedNode,
-                    new Class[]{ DBSInstance.class, DBSObjectContainer.class },
-                    new Class[] { DBSObjectContainer.class },
-                    new Class[]{ DBSSchema.class });
-                if (node != null) {
-                    try {
-                        checkValidContainerNode(node);
-                        setSelectedNode((DBNDatabaseNode) node);
-                        addNodeToHistory((DBNDatabaseNode) node);
-                        saveHistory();
-                    } catch (DBException e) {
-                        DBWorkbench.getPlatformUI().showError(UIMessages.bad_container_node,
-                            NLS.bind(UIMessages.bad_container_node_message, node.getName()), e);
-                    }
-                }
-                updateToolTips();
-            }
-        };
-        browseButton = UIUtils.createPushButton(
-            this,
+        ToolBar browseToolBar = new ToolBar(this, SWT.FLAT | SWT.HORIZONTAL | SWT.RIGHT);
+        browseButton = UIUtils.createToolItem(
+            browseToolBar,
             UIMessages.browse_button_choose,
             UIMessages.browse_button_choose_tooltip,
             UIIcon.OPEN,
-            SelectionListener.widgetSelectedAdapter(e -> containerSelector.run()));
+            SelectionListener.widgetSelectedAdapter(e -> browseContainer()));
         containerNameCombo.addMouseListener(new MouseAdapter() {
             @Override
             public void mouseDoubleClick(MouseEvent e) {
-                containerSelector.run();
+                browseContainer();
             }
         });
 
         loadHistory();
 
         updateToolTips();
+    }
+
+    public void browseContainer() {
+        if (project == null) {
+            return;
+        }
+        DBNModel navigatorModel = project.getNavigatorModel();
+        assert navigatorModel != null;
+        DBNProject rootNode = navigatorModel.getRoot().getProjectNode(project);
+        assert rootNode != null;
+        DBNNode selectedNode = getSelectedNode();
+        DBNNode node = selectContainer(rootNode.getDatabases(), selectedNode);
+        if (node != null && isContainerSelectable(node)) {
+            try {
+                checkValidContainerNode(node);
+                setSelectedNode((DBNDatabaseNode) node);
+                addNodeToHistory((DBNDatabaseNode) node);
+                saveHistory();
+            } catch (DBException e) {
+                DBWorkbench.getPlatformUI().showError(UIMessages.bad_container_node,
+                    NLS.bind(UIMessages.bad_container_node_message, node.getName()), e);
+            }
+        }
+        updateToolTips();
+    }
+
+    @Nullable
+    protected DBNNode selectContainer(@NotNull DBNNode rootNode, @Nullable DBNNode selectedNode) {
+        return DBWorkbench.getPlatformUI().selectObject(
+            getShell(),
+            containerHint != null ? containerHint : containerTitle,
+            rootNode,
+            selectedNode,
+            new Class[] {DBSInstance.class, DBSObjectContainer.class},
+            new Class[] {DBSObjectContainer.class},
+            new Class[] {DBSSchema.class}
+        );
+    }
+
+    protected boolean isContainerSelectable(@NotNull DBNNode node) {
+        return true;
     }
 
     public void checkValidContainerNode(DBNNode node) throws DBException {
@@ -242,10 +257,16 @@ public abstract class ObjectContainerSelectorPanel extends Composite {
                         }
                     });
                 } catch (InvocationTargetException e) {
-                    DBWorkbench.getPlatformUI().showError("Bad container path", "Can't find database node by path " + historyItem.containerPath, e.getTargetException());
+                    DBWorkbench.getPlatformUI().showError(
+                        UIMessages.container_path_error_title,
+                        NLS.bind(UIMessages.container_path_error_message, historyItem.containerPath), e.getTargetException());
                 }
             }
             if (historyItem.containerNode != null) {
+                if (!isContainerSelectable(historyItem.containerNode)) {
+                    setContainerInfo((DBNDatabaseNode) getSelectedNode());
+                    return;
+                }
                 setSelectedNode(historyItem.containerNode);
                 moveHistoryItemToBeginning(historyItem);
             } else {
@@ -309,6 +330,7 @@ public abstract class ObjectContainerSelectorPanel extends Composite {
     }
 
     public void setContainerInfo(DBNDatabaseNode node) {
+        setContainerText(null);
         if (node == null) {
             containerIcon.setImage(DBeaverIcons.getImage(DBIcon.TYPE_UNKNOWN));
             containerNameCombo.select(-1);
@@ -318,6 +340,13 @@ public abstract class ObjectContainerSelectorPanel extends Composite {
         containerIcon.setImage(DBeaverIcons.getImage(node.getNodeIconDefault()));
 
         moveHistoryItemToBeginning(item);
+    }
+
+    public void setContainerText(@Nullable String text) {
+        containerHintOverride = CommonUtils.isEmpty(text) ? null : text;
+        if (!containerNameCombo.isDisposed()) {
+            containerNameCombo.redraw();
+        }
     }
 
     protected abstract void setSelectedNode(@NotNull DBNDatabaseNode node);

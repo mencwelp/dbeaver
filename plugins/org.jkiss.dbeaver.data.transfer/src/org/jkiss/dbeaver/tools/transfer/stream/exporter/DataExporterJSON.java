@@ -1,6 +1,6 @@
 /*
  * DBeaver - Universal Database Manager
- * Copyright (C) 2010-2025 DBeaver Corp and others
+ * Copyright (C) 2010-2026 DBeaver Corp and others
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -74,11 +74,6 @@ public class DataExporterJSON extends StreamExporterAbstract implements IDocumen
     }
 
     @Override
-    public void dispose() {
-        super.dispose();
-    }
-
-    @Override
     public void exportHeader(DBCSession session) throws DBException, IOException {
         columns = getSite().getAttributes();
         tableName = getSite().getSource().getName();
@@ -117,7 +112,10 @@ public class DataExporterJSON extends StreamExporterAbstract implements IDocumen
                     writeTextCell(null, true);
                 } else if (cellValue instanceof DBDContent content) {
                     writeContentValue(session, resultSet, content);
-                } else if (cellValue instanceof Number || cellValue instanceof Boolean) {
+                } else if (cellValue instanceof Number number) {
+                    // JSON has no literals for NaN and infinity. Write them as strings, like PostgreSQL to_json does
+                    writeTextCell(number.toString(), !isFiniteNumber(number));
+                } else if (cellValue instanceof Boolean) {
                     out.write(cellValue.toString());
                 } else if (cellValue instanceof Date && formatDateISO) {
                     writeTextCell(JSONUtils.formatDate((Date) cellValue), true);
@@ -163,6 +161,15 @@ public class DataExporterJSON extends StreamExporterAbstract implements IDocumen
             out.write("}");
         }
         out.write("\n");
+    }
+
+    private static boolean isFiniteNumber(@NotNull Number number) {
+        if (number instanceof Double doubleValue) {
+            return Double.isFinite(doubleValue);
+        } else if (number instanceof Float floatValue) {
+            return Float.isFinite(floatValue);
+        }
+        return true;
     }
 
     private void writeTextCell(@Nullable String value, boolean escape) {

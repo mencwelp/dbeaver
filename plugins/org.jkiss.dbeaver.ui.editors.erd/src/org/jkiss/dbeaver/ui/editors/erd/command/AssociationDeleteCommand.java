@@ -1,6 +1,6 @@
 /*
  * DBeaver - Universal Database Manager
- * Copyright (C) 2010-2025 DBeaver Corp and others
+ * Copyright (C) 2010-2026 DBeaver Corp and others
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -18,6 +18,7 @@ package org.jkiss.dbeaver.ui.editors.erd.command;
 
 import org.eclipse.gef.EditPart;
 import org.eclipse.gef.commands.Command;
+import org.eclipse.osgi.util.NLS;
 import org.eclipse.swt.SWT;
 import org.jkiss.dbeaver.model.erd.ERDAssociation;
 import org.jkiss.dbeaver.model.erd.ERDElement;
@@ -26,6 +27,7 @@ import org.jkiss.dbeaver.model.virtual.DBVEntity;
 import org.jkiss.dbeaver.model.virtual.DBVEntityForeignKey;
 import org.jkiss.dbeaver.model.virtual.DBVUtils;
 import org.jkiss.dbeaver.ui.UIUtils;
+import org.jkiss.dbeaver.ui.editors.erd.internal.ERDUIMessages;
 import org.jkiss.dbeaver.ui.editors.erd.part.AssociationPart;
 import org.jkiss.dbeaver.ui.editors.erd.part.AttributePart;
 import org.jkiss.dbeaver.ui.editors.erd.part.EntityPart;
@@ -65,12 +67,20 @@ public class AssociationDeleteCommand extends Command {
     public void execute() {
         DBSEntityAssociation entityAssociation = association.getObject();
         if (entityAssociation instanceof DBVEntityForeignKey) {
-            if (!UIUtils.confirmAction("Delete logical key", "Are you sure you want to delete logical key '" + part.getAssociation().getName() + "'?")) {
+            if (!UIUtils.confirmAction(
+                ERDUIMessages.logical_key_delete_confirm_title,
+                NLS.bind(ERDUIMessages.logical_key_delete_confirm_message, part.getAssociation().getName())
+            )) {
                 return;
             }
             DBVEntity vEntity = DBVUtils.getVirtualEntity(entityAssociation.getParentObject(), false);
             if (vEntity == null) {
-                UIUtils.showMessageBox(UIUtils.getActiveWorkbenchShell(), "No virtual entity", "Can't find association owner virtual entity", SWT.ICON_ERROR);
+                UIUtils.showMessageBox(
+                    UIUtils.getActiveWorkbenchShell(),
+                    ERDUIMessages.erd_no_virtual_entity_title,
+                    ERDUIMessages.erd_no_virtual_entity_message,
+                    SWT.ICON_ERROR
+                );
                 return;
             }
             vEntity.removeForeignKey((DBVEntityForeignKey) entityAssociation);
@@ -109,4 +119,3 @@ public class AssociationDeleteCommand extends Command {
     }
 
 }
-

@@ -17,9 +17,11 @@
 package org.jkiss.dbeaver.model;
 
 import org.eclipse.core.runtime.IAdaptable;
+import org.eclipse.core.runtime.IStatus;
 import org.eclipse.core.runtime.Status;
 import org.eclipse.osgi.util.NLS;
 import org.jkiss.code.NotNull;
+import org.jkiss.code.NotNullWhen;
 import org.jkiss.code.Nullable;
 import org.jkiss.dbeaver.DBException;
 import org.jkiss.dbeaver.Log;
@@ -33,7 +35,6 @@ import org.jkiss.dbeaver.model.exec.*;
 import org.jkiss.dbeaver.model.impl.AbstractExecutionSource;
 import org.jkiss.dbeaver.model.impl.DBObjectNameCaseTransformer;
 import org.jkiss.dbeaver.model.impl.data.DBDValueError;
-import org.jkiss.dbeaver.model.impl.data.DefaultValueHandler;
 import org.jkiss.dbeaver.model.impl.sql.BasicSQLDialect;
 import org.jkiss.dbeaver.model.messages.ModelMessages;
 import org.jkiss.dbeaver.model.navigator.DBNDatabaseFolder;
@@ -62,6 +63,7 @@ import org.jkiss.utils.Pair;
 
 import java.lang.reflect.InvocationTargetException;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * DBUtils
@@ -86,6 +88,7 @@ public final class DBUtils {
                     }
                 } else {
                     log.debug("Path index item " + indexItem.index() + " is out of range for " + arg);
+                    return DBDVoid.INSTANCE;
                 }
             } else {
                 log.debug("Cannot apply path index item to " + arg);
@@ -223,6 +226,9 @@ public final class DBUtils {
         if (dataSource == null) {
             // It is not SQL identifier, let's just make it simple then
             for (DBPNamedObject namePart : path) {
+                if (namePart == null) {
+                    continue;
+                }
                 if (isVirtualObject(namePart)) {
                     continue;
                 }
@@ -348,6 +354,21 @@ public final class DBUtils {
         @Nullable String objectName,
         boolean forceConnection
     ) throws DBException {
+        return getObjectByPath(
+            monitor, executionContext, rootSC, catalogName, schemaName, objectName, forceConnection, true);
+    }
+
+    @Nullable
+    public static DBSObject getObjectByPath(
+        @NotNull DBRProgressMonitor monitor,
+        @NotNull DBCExecutionContext executionContext,
+        @NotNull DBSObjectContainer rootSC,
+        @Nullable String catalogName,
+        @Nullable String schemaName,
+        @Nullable String objectName,
+        boolean forceConnection,
+        boolean caseSensitive
+    ) throws DBException {
         if (!CommonUtils.isEmpty(catalogName)) {
             Class<? extends DBSObject> childType = rootSC.getPrimaryChildType(monitor);
             if (DBSSchema.class.isAssignableFrom(childType) || DBSEntity.class.isAssignableFrom(childType)) {
@@ -357,12 +378,12 @@ public final class DBUtils {
         }
         if (!CommonUtils.isEmpty(catalogName) && !CommonUtils.isEmpty(schemaName)) {
             // We have both both - just search both
-            DBSObject catalog = rootSC.getChild(monitor, catalogName);
+            DBSObject catalog = getContainerChild(monitor, rootSC, catalogName, caseSensitive);
             if (!(catalog instanceof DBSObjectContainer catalogOC)) {
                 return null;
             }
             rootSC = catalogOC;
-            DBSObject schema = rootSC.getChild(monitor, schemaName);
+            DBSObject schema = getContainerChild(monitor, rootSC, schemaName, caseSensitive);
             if (!(schema instanceof DBSObjectContainer schemaOC)) {
                 return null;
             }
@@ -383,7 +404,7 @@ public final class DBUtils {
                     tryContainer = contextDefaults.getDefaultCatalog();
                 }
             }
-            DBSObject sc = tryContainer.getChild(monitor, containerName);
+            DBSObject sc = getContainerChild(monitor, tryContainer, containerName, caseSensitive);
             if (!forceConnection && !DBStructUtils.isConnectedContainer(sc)) {
                 sc = null;
             }
@@ -404,7 +425,7 @@ public final class DBUtils {
                         sc = selectedObject;
                     } else if (selectedObject instanceof DBSObjectContainer objectContainer) {
                         // Get schema in catalog
-                        sc = objectContainer.getChild(monitor, containerName);
+                        sc = getContainerChild(monitor, objectContainer, containerName, caseSensitive);
                     }
                 }
                 if (!(sc instanceof DBSObjectContainer)) {
@@ -415,7 +436,7 @@ public final class DBUtils {
                 // Probably on this step we found a catalog, but not a schema.
                 Class<? extends DBSObject> childType = catalog.getPrimaryChildType(monitor);
                 if (DBSSchema.class.isAssignableFrom(childType)) {
-                    DBSObject child = catalog.getChild(monitor, schemaName);
+                    DBSObject child = getContainerChild(monitor, catalog, schemaName, caseSensitive);
                     if (child instanceof DBSSchema) {
                         sc = child;
                     }
@@ -426,7 +447,7 @@ public final class DBUtils {
         if (objectName == null) {
             return rootSC;
         }
-        final DBSObject object = rootSC.getChild(monitor, objectName);
+        final DBSObject object = getContainerChild(monitor, rootSC, objectName, caseSensitive);
         if (object instanceof DBSEntity) {
             return object;
         } else {
@@ -434,12 +455,34 @@ public final class DBUtils {
             // Try to use selected object
             DBSObject selectedObject = DBUtils.getSelectedObject(executionContext);
             if (selectedObject instanceof DBSObjectContainer oc) {
-                return oc.getChild(monitor, objectName);
+                return getContainerChild(monitor, oc, objectName, caseSensitive);
             }
 
             // Table container not found
             return object;
         }
+    }
+
+    @Nullable
+    private static DBSObject getContainerChild(
+        @NotNull DBRProgressMonitor monitor,
+        @NotNull DBSObjectContainer container,
+        @NotNull String childName,
+        boolean caseSensitive
+    ) throws DBException {
+        DBSObject child = container.getChild(monitor, childName);
+        if (child != null || caseSensitive) {
+            return child;
+        }
+        Collection<? extends DBSObject> children = container.getChildren(monitor);
+        if (children != null) {
+            for (DBSObject candidate : children) {
+                if (childName.equalsIgnoreCase(candidate.getName())) {
+                    return candidate;
+                }
+            }
+        }
+        return null;
     }
 
     @Nullable
@@ -572,26 +615,23 @@ public final class DBUtils {
     @NotNull
     public static DBSObject[] getObjectPath(@NotNull DBSObject object, boolean includeSelf) {
         int depth = 0;
-        final DBSObject root = includeSelf ? object :
-            ((object instanceof DBSTablePartition part) && part.needFullPath() && part.isSubPartition()) ? part.getPartitionParent() :
-        object.getParentObject();
-        for (DBSObject obj = root; obj != null; obj = obj.getParentObject()) {
+        final DBSObject root = includeSelf ? object : getStructuralParent(object);
+        for (DBSObject obj = root; obj != null; obj = getStructuralParent(obj)) {
             obj = getPublicObjectContainer(obj);
-            depth++;
-        }
-        if ((object instanceof DBSTablePartition part) && part.needFullPath()) {
-            // For a parent table
             depth++;
         }
         DBSObject[] path = new DBSObject[depth];
-        for (DBSObject obj = root; obj != null; obj = obj.getParentObject()) {
+        for (DBSObject obj = root; obj != null; obj = getStructuralParent(obj)) {
             obj = getPublicObjectContainer(obj);
             path[depth-- - 1] = obj;
-            if ((obj instanceof DBSTablePartition part) && part.needFullPath()) {
-                path[depth-- - 1] = part.getParentTable();
-            }
         }
         return path;
+    }
+
+    @Nullable
+    public static DBSObject getStructuralParent(@NotNull DBSObject object) {
+        return object instanceof DBSObjectWithStructuralParent structuralObject
+            ? structuralObject.getStructuralParent() : object.getParentObject();
     }
 
     public static String getObjectFullId(@NotNull DBSObject object) {
@@ -601,10 +641,13 @@ public final class DBUtils {
             if (isVirtualObject(obj)) {
                 continue;
             }
+            obj = getPublicObjectContainer(obj);
+            if (obj == null) {
+                break;
+            }
             if (!pathStr.isEmpty()) {
                 pathStr.append('/');
             }
-            obj = getPublicObjectContainer(obj);
             if (obj instanceof DBPDataSourceContainer ds) {
                 pathStr.append(ds.getId());
             } else {
@@ -631,6 +674,24 @@ public final class DBUtils {
         @NotNull DBPProject project,
         @NotNull String objectId
     ) throws DBException {
+        return findObjectById(monitor, project, objectId, false);
+    }
+
+    /**
+     * Find object by unique ID.
+     * Note: this function searches only inside DBSObjectContainer objects.
+     * Usually it works only for entities and entity containers (schemas, catalogs).
+     *
+     * @param tryRefreshContainers if {@code true}, then if object is not found in container,
+     *                             it will try to refresh container and search again.
+     */
+    @Nullable
+    public static DBSObject findObjectById(
+        @NotNull DBRProgressMonitor monitor,
+        @NotNull DBPProject project,
+        @NotNull String objectId,
+        boolean tryRefreshContainers
+    ) throws DBException {
         String[] names = objectId.split("/");
         DBPDataSourceContainer dataSourceContainer = project.getDataSourceRegistry().getDataSource(names[0]);
         if (dataSourceContainer == null) {
@@ -642,7 +703,7 @@ public final class DBUtils {
         }
         if (!dataSourceContainer.isConnected()) {
             try {
-                dataSourceContainer.connect(monitor, true, true);
+                connectDataSourceIfNeeded(monitor, dataSourceContainer);
             } catch (DBException e) {
                 throw new DBException("Error connecting to datasource '" + dataSourceContainer.getName() + "'", e);
             }
@@ -658,6 +719,11 @@ public final class DBUtils {
             for (int i = 1; i < names.length - 1; i++) {
                 String name = names[i];
                 DBSObject child = sc.getChild(monitor, name);
+                if (child == null && tryRefreshContainers && sc instanceof DBPRefreshableObject ro) {
+                    // Try refreshing, maybe object was not cached
+                    ro.refreshObject(monitor);
+                    child = sc.getChild(monitor, name);
+                }
                 if (child == null) {
                     log.debug("Can't find child container " + name + " in container " + DBUtils.getObjectFullName(sc, DBPEvaluationContext.UI));
                     return null;
@@ -677,6 +743,11 @@ public final class DBUtils {
         String objectName = names[names.length - 1];
         if (sc != null) {
             DBSObject object = sc.getChild(monitor, objectName);
+            if (object == null && tryRefreshContainers && sc instanceof DBPRefreshableObject ro) {
+                // Try refreshing, maybe object was not cached
+                ro.refreshObject(monitor);
+                object = sc.getChild(monitor, objectName);
+            }
             if (object == null) {
                 log.debug("Child object '" + objectName + "' not found in container " + DBUtils.getObjectFullName(sc, DBPEvaluationContext.UI));
                 throw new DBException("Child object '" + objectName + "' not found in container " + DBUtils.getObjectFullName(sc, DBPEvaluationContext.UI));
@@ -807,9 +878,8 @@ public final class DBUtils {
      */
     @Nullable
     public static Object getRowValueByPath(@NotNull DBDValueRow row, @NotNull ResultSetValuePath valuePath) {
-        if (!(valuePath.pathItems().getFirst() instanceof ResultSetValuePath.PathAttributeItem rootAttr
-            && rootAttr.attribute() instanceof DBDAttributeBinding rootBinding)
-        ) {
+        DBDAttributeBinding rootBinding = getRootValueBinding(valuePath);
+        if (rootBinding == null) {
             log.debug("Root valuePath item expected to be an attribute binding.");
             return null;
         }
@@ -824,12 +894,74 @@ public final class DBUtils {
         int i = 1;
         while (value != null && i < valuePath.pathItems().size()) {
             value = valuePath.pathItems().get(i).apply(RSV_PATH_ITEM_VALUE_RESOLVER, value);
+            if (value == DBDVoid.INSTANCE) {
+                return value;
+            }
             i++;
         }
         if (i < valuePath.pathItems().size()) {
             log.debug("ResultSet value valuePath was not completely applied.");
         }
         return value;
+    }
+
+    @Nullable
+    public static DBDAttributeBinding getRootValueBinding(@Nullable ResultSetValuePath valuePath) {
+        if (valuePath != null && !valuePath.pathItems().isEmpty()
+            && valuePath.pathItems().getFirst() instanceof ResultSetValuePath.PathAttributeItem root
+            && root.attribute() instanceof DBDAttributeBinding binding) {
+            return binding;
+        }
+        return null;
+    }
+
+    /**
+     * Update a nested value using the same ordered attribute and index steps as {@link #getRowValueByPath}.
+     * The first step identifies the root attribute; the supplied root value is its already resolved value.
+     * Traverse the intermediate steps and set the last collection item or composite attribute.
+     * An invalid or missing intermediate step throws instead of silently returning null as a read can.
+     */
+    public static void updateValueByPath(
+        @NotNull DBDValue rootValue,
+        @NotNull ResultSetValuePath valuePath,
+        @Nullable Object newValue
+    ) throws DBCException {
+        List<ResultSetValuePath.PathItem> items = valuePath.pathItems();
+        if (items.size() < 2 || getRootValueBinding(valuePath) == null) {
+            throw new DBCException("Invalid nested value path");
+        }
+
+        Object parent = rootValue;
+        for (int i = 1; i < items.size() - 1; i++) {
+            ResultSetValuePath.PathItem item = items.get(i);
+            if (item instanceof ResultSetValuePath.PathIndexItem index && parent instanceof DBDCollection collection) {
+                checkValuePathIndex(index.index(), collection);
+                parent = collection.getItem(index.index());
+            } else if (item instanceof ResultSetValuePath.PathAttributeItem attribute && parent instanceof DBDComposite composite) {
+                parent = composite.getAttributeValue(attribute.attribute());
+            } else {
+                throw new DBCException("Cannot resolve nested value path");
+            }
+            if (parent == null) {
+                throw new DBCException("Nested value path contains a null intermediate value");
+            }
+        }
+
+        ResultSetValuePath.PathItem last = items.getLast();
+        if (last instanceof ResultSetValuePath.PathIndexItem index && parent instanceof DBDCollection collection) {
+            checkValuePathIndex(index.index(), collection);
+            collection.setItem(index.index(), newValue);
+        } else if (last instanceof ResultSetValuePath.PathAttributeItem attribute && parent instanceof DBDComposite composite) {
+            composite.setAttributeValue(attribute.attribute(), newValue);
+        } else {
+            throw new DBCException("Cannot update nested value path");
+        }
+    }
+
+    private static void checkValuePathIndex(int index, @NotNull DBDCollection collection) throws DBCException {
+        if (index < 0 || index >= collection.getItemCount()) {
+            throw new DBCException("Collection index out of range: " + index);
+        }
     }
 
     @Nullable
@@ -902,7 +1034,9 @@ public final class DBUtils {
             }
         }
         if (currentIndex < nestedIndexes.length) {
-            log.debug("Not all of nested indexes were used, we might have missed the desired value.");
+            // An index belonging to a deeper row must not resolve to this attribute's ancestor value.
+            log.debug("Not all of nested indexes were used to resolve the value.");
+            return null;
         }
         return value;
     }
@@ -1067,7 +1201,11 @@ public final class DBUtils {
     }
 
     @NotNull
-    public static DBDValueHandler findValueHandler(@Nullable DBPDataSource dataSource, @Nullable DBDFormatSettings preferences, @NotNull DBSTypedObject column) {
+    public static DBDValueHandler findValueHandler(
+        @NotNull DBPDataSource dataSource,
+        @NotNull DBDFormatSettings preferences,
+        @NotNull DBSTypedObject column
+    ) {
         DBDValueHandler valueHandler = null;
         // Get handler provider from datasource
         DBDValueHandlerProvider handlerProvider = getAdapter(DBDValueHandlerProvider.class, dataSource);
@@ -1078,21 +1216,18 @@ public final class DBUtils {
             }
         }
         // Get handler provider from registry
-        // Note: datasource CAN be null. For example when we import data from local files (csv)
         if (dataSource != null) {
+            // FIXME: Datasource might be null in test env
             handlerProvider = DBWorkbench.getPlatform().getValueHandlerRegistry().getValueHandlerProvider(
                 dataSource, column);
             if (handlerProvider != null) {
                 valueHandler = handlerProvider.getValueHandler(dataSource, preferences, column);
             }
         }
+
         // Use default handler
         if (valueHandler == null) {
-            if (preferences == null) {
-                valueHandler = DefaultValueHandler.INSTANCE;
-            } else {
-                valueHandler = preferences.getDefaultValueHandler();
-            }
+            valueHandler = preferences.getDefaultValueHandler();
         }
         return valueHandler;
     }
@@ -1209,15 +1344,21 @@ public final class DBUtils {
     }
 
     @NotNull
-    public static List<DBSEntityReferrer> getAttributeReferrers(@NotNull DBRProgressMonitor monitor, @NotNull DBSEntityAttribute entityAttribute, boolean includeVirtual)
-        throws DBException {
+    public static List<DBSEntityReferrer> getAttributeReferrers(
+        @NotNull DBRProgressMonitor monitor,
+        @NotNull DBSEntityAttribute entityAttribute,
+        boolean includeVirtual
+    ) throws DBException {
         DBSEntity entity = entityAttribute.getParentObject();
-        Collection<? extends DBSEntityAssociation> associations = includeVirtual ? DBVUtils.getAllAssociations(monitor, entity) : entity.getAssociations(monitor);
+        Collection<? extends DBSEntityAssociation> associations = includeVirtual ?
+            DBVUtils.getAllAssociations(monitor, entity) : entity.getAssociations(monitor);
         if (associations != null) {
             List<DBSEntityReferrer> refs = new ArrayList<>();
             for (DBSEntityAssociation fk : associations) {
-                if (fk instanceof DBSEntityReferrer referrer && DBUtils.getConstraintAttribute(monitor, referrer, entityAttribute) != null) {
-                    refs.add((DBSEntityReferrer) fk);
+                if (fk instanceof DBSEntityReferrer referrer &&
+                    DBUtils.getConstraintAttribute(monitor, referrer, entityAttribute) != null
+                ) {
+                    refs.add(referrer);
                 }
             }
             return refs;
@@ -1226,8 +1367,10 @@ public final class DBUtils {
     }
 
     @NotNull
-    public static List<? extends DBSEntityAttribute> getBestTableIdentifier(@NotNull DBRProgressMonitor monitor, @NotNull DBSEntity entity)
-        throws DBException {
+    public static List<? extends DBSEntityAttribute> getBestTableIdentifier(
+        @NotNull DBRProgressMonitor monitor,
+        @NotNull DBSEntity entity
+    ) throws DBException {
         if (entity instanceof DBSTable table && table.isView()) {
             return Collections.emptyList();
         }
@@ -1293,7 +1436,10 @@ public final class DBUtils {
         }
     }
 
-    public static boolean isIdentifierIndex(DBRProgressMonitor monitor, DBSTableIndex index) throws DBException {
+    public static boolean isIdentifierIndex(
+        @NotNull DBRProgressMonitor monitor,
+        @NotNull DBSTableIndex index
+    ) throws DBException {
         if (!index.isUnique()) {
             return false;
         }
@@ -1310,7 +1456,10 @@ public final class DBUtils {
         return true;
     }
 
-    public static boolean isIdentifierConstraint(DBRProgressMonitor monitor, DBSEntityConstraint constraint) throws DBException {
+    public static boolean isIdentifierConstraint(
+        @NotNull DBRProgressMonitor monitor,
+        @NotNull DBSEntityConstraint constraint
+    ) throws DBException {
         if (constraint.getConstraintType().isUnique()) {
             if (constraint instanceof DBSEntityReferrer referrer) {
                 List<? extends DBSEntityAttributeRef> attrs = referrer.getAttributeReferences(monitor);
@@ -1334,8 +1483,12 @@ public final class DBUtils {
         return false;
     }
 
-    public static DBSEntityConstraint findEntityConstraint(@NotNull DBRProgressMonitor monitor, @NotNull DBSEntity entity, @NotNull Collection<? extends DBSEntityAttribute> attributes)
-        throws DBException {
+    @Nullable
+    public static DBSEntityConstraint findEntityConstraint(
+        @NotNull DBRProgressMonitor monitor,
+        @NotNull DBSEntity entity,
+        @NotNull Collection<? extends DBSEntityAttribute> attributes
+    ) throws DBException {
         // Check constraints
         Collection<? extends DBSEntityConstraint> constraints = entity.getConstraints(monitor);
         if (!CommonUtils.isEmpty(constraints)) {
@@ -1358,7 +1511,11 @@ public final class DBUtils {
         return null;
     }
 
-    public static boolean referrerMatches(@NotNull DBRProgressMonitor monitor, @NotNull DBSEntityReferrer referrer, @NotNull Collection<? extends DBSEntityAttribute> attributes) throws DBException {
+    public static boolean referrerMatches(
+        @NotNull DBRProgressMonitor monitor,
+        @NotNull DBSEntityReferrer referrer,
+        @NotNull Collection<? extends DBSEntityAttribute> attributes
+    ) throws DBException {
         final List<? extends DBSEntityAttributeRef> refs = referrer.getAttributeReferences(monitor);
         if (refs != null && !refs.isEmpty() && attributes.size() == refs.size()) {
             Iterator<? extends DBSEntityAttribute> attrIterator = attributes.iterator();
@@ -1411,7 +1568,11 @@ public final class DBUtils {
     }
 
     @Nullable
-    public static DBSEntityAttributeRef getConstraintAttribute(@NotNull DBRProgressMonitor monitor, @NotNull DBSEntityReferrer constraint, @NotNull DBSEntityAttribute tableColumn) throws DBException {
+    public static DBSEntityAttributeRef getConstraintAttribute(
+        @NotNull DBRProgressMonitor monitor,
+        @NotNull DBSEntityReferrer constraint,
+        @NotNull DBSEntityAttribute tableColumn
+    ) throws DBException {
         Collection<? extends DBSEntityAttributeRef> columns = constraint.getAttributeReferences(monitor);
         if (columns != null) {
             for (DBSEntityAttributeRef constraintColumn : columns) {
@@ -1424,7 +1585,11 @@ public final class DBUtils {
     }
 
     @Nullable
-    public static DBSEntityAttributeRef getConstraintAttribute(@NotNull DBRProgressMonitor monitor, @NotNull DBSEntityReferrer constraint, @NotNull String columnName) throws DBException {
+    public static DBSEntityAttributeRef getConstraintAttribute(
+        @NotNull DBRProgressMonitor monitor,
+        @NotNull DBSEntityReferrer constraint,
+        @NotNull String columnName
+    ) throws DBException {
         Collection<? extends DBSEntityAttributeRef> columns = constraint.getAttributeReferences(monitor);
         if (columns != null) {
             for (DBSEntityAttributeRef constraintColumn : columns) {
@@ -1446,7 +1611,8 @@ public final class DBUtils {
         @NotNull DBRProgressMonitor monitor,
         @NotNull DBSEntityAssociation association,
         @NotNull DBSEntityAttribute tableColumn,
-        boolean reference) throws DBException {
+        boolean reference
+    ) throws DBException {
         final DBSEntityConstraint refConstr = association.getReferencedConstraint();
         if (association instanceof DBSEntityReferrer eRef && refConstr instanceof DBSEntityReferrer rRef) {
             final Collection<? extends DBSEntityAttributeRef> ownAttrs = eRef.getAttributeReferences(monitor);
@@ -1479,7 +1645,8 @@ public final class DBUtils {
         @NotNull DBCStatementType statementType,
         @NotNull String query,
         long offset,
-        long maxRows) throws DBCException {
+        long maxRows
+    ) throws DBCException {
         SQLQuery sqlQuery = new SQLQuery(session.getDataSource(), query);
         return makeStatement(
             executionSource,
@@ -1497,8 +1664,8 @@ public final class DBUtils {
         @NotNull DBCStatementType statementType,
         @NotNull SQLQuery sqlQuery,
         long offset,
-        long maxRows)
-        throws DBCException {
+        long maxRows
+    ) throws DBCException {
         // We need to detect whether it is a plain select statement
         // or some DML. For DML statements we mustn't set limits
         // because it sets update rows limit [SQL Server]
@@ -1552,11 +1719,7 @@ public final class DBUtils {
             queryText = sqlQuery.getText();
         }
 
-        DBCStatement dbStat = statementType == DBCStatementType.SCRIPT ?
-            createStatement(session, queryText, doScrollable) :
-            makeStatement(session, queryText, doScrollable);
-        dbStat.setStatementSource(executionSource);
-
+        DBCStatement dbStat = getStatement(executionSource, session, statementType, sqlQuery, queryText, doScrollable);
         if (offset > 0 || hasLimits || (possiblySelect && maxRows > 0 && !limitAffectsDML)) {
             if (limitTransformer == null) {
                 if (isShouldSetLimit) {
@@ -1574,10 +1737,31 @@ public final class DBUtils {
     }
 
     @NotNull
+    private static DBCStatement getStatement(
+        @Nullable DBCExecutionSource executionSource,
+        @NotNull DBCSession session,
+        @NotNull DBCStatementType statementType,
+        @NotNull SQLQuery sqlQuery,
+        @NotNull String queryText,
+        boolean doScrollable
+    ) throws DBCException {
+        DBCStatementProducer producer = getAdapter(DBCStatementProducer.class, session.getDataSource());
+        if (producer != null && producer.useAdapter(sqlQuery)) {
+            return producer.createStatement(executionSource, session, sqlQuery, queryText, doScrollable);
+        } else {
+            DBCStatement dbStat = statementType == DBCStatementType.SCRIPT ? createStatement(session, queryText, doScrollable) :
+                makeStatement(session, queryText, doScrollable);
+            dbStat.setStatementSource(executionSource);
+            return dbStat;
+        }
+    }
+
+    @NotNull
     public static DBCStatement createStatement(
         @NotNull DBCSession session,
         @NotNull String query,
-        boolean scrollable) throws DBCException {
+        boolean scrollable
+    ) throws DBCException {
         SQLDialect dialect = SQLUtils.getDialectFromObject(session.getDataSource());
 
         DBCStatementType statementType = DBCStatementType.SCRIPT;
@@ -1598,7 +1782,8 @@ public final class DBUtils {
     public static DBCStatement makeStatement(
         @NotNull DBCSession session,
         @NotNull String query,
-        boolean scrollable) throws DBCException {
+        boolean scrollable
+    ) throws DBCException {
         DBCStatementType statementType = DBCStatementType.QUERY;
         // Normalize query
         query = SQLUtils.makeUnifiedLineFeeds(session.getDataSource(), query);
@@ -1619,14 +1804,18 @@ public final class DBUtils {
         fireObjectUpdate(object, null, null);
     }
 
-    public static void fireObjectUpdate(DBSObject object, boolean enabled) {
+    public static void fireObjectUpdate(@Nullable DBSObject object, boolean enabled) {
         final DBPDataSourceContainer container = getContainer(object);
         if (container != null) {
             container.fireEvent(new DBPEvent(DBPEvent.Action.OBJECT_UPDATE, object, enabled));
         }
     }
 
-    public static void fireObjectUpdate(DBSObject object, @Nullable Map<String, Object> options, @Nullable Object data) {
+    public static void fireObjectUpdate(
+        @Nullable DBSObject object,
+        @Nullable Map<String, Object> options,
+        @Nullable Object data
+    ) {
         final DBPDataSourceContainer container = getContainer(object);
         if (container != null) {
             DBPEvent event = new DBPEvent(DBPEvent.Action.OBJECT_UPDATE, object, data);
@@ -1639,7 +1828,7 @@ public final class DBUtils {
         fireObjectUpdate(object, null, data);
     }
 
-    public static void fireObjectAdd(DBSObject object, Map<String, Object> options) {
+    public static void fireObjectAdd(@Nullable DBSObject object, @NotNull Map<String, Object> options) {
         final DBPDataSourceContainer container = getContainer(object);
         if (container != null) {
             DBPEvent event = new DBPEvent(DBPEvent.Action.OBJECT_ADD, object);
@@ -1648,7 +1837,7 @@ public final class DBUtils {
         }
     }
 
-    public static void fireObjectRemove(DBSObject object) {
+    public static void fireObjectRemove(@Nullable DBSObject object) {
         final DBPDataSourceContainer container = getContainer(object);
         if (container != null) {
             container.fireEvent(new DBPEvent(DBPEvent.Action.OBJECT_REMOVE, object));
@@ -1738,7 +1927,8 @@ public final class DBUtils {
     /**
      * Returns DBPDataSourceContainer from DBPDataSource or object itself otherwise
      */
-    public static DBSObject getPublicObjectContainer(@NotNull DBSObject object) {
+    @NotNullWhen("object != null")
+    public static DBSObject getPublicObjectContainer(@Nullable DBSObject object) {
         if (object instanceof DBPDataSource ds) {
             return ds.getContainer();
         } else {
@@ -2251,7 +2441,7 @@ public final class DBUtils {
             }
         }
         DBPDataSource dataSource = object.getDataSource();
-        if (dataSource == null || dataSource.isConnectionRefreshing()) {
+        if (dataSource == null || dataSource.isConnectionRefreshing() || !dataSource.hasDefaultInstance()) {
             return null;
         }
         return dataSource.getDefaultInstance();
@@ -2643,8 +2833,8 @@ public final class DBUtils {
                     }
                 }
             }
-        } else if (parent instanceof DBNDatabaseFolder) {
-            Collection<DBSObject> dbsObjects = ((DBNDatabaseFolder) parent).getChildrenObjects(monitor);
+        } else if (parent instanceof DBNDatabaseFolder folder) {
+            Collection<DBSObject> dbsObjects = folder.getChildrenObjects(monitor);
             for (DBSObject dbsObject : dbsObjects) {
                 List<DBSDataContainer> containers = getAllDataContainersFromParentContainer(monitor, dbsObject);
                 if (!CommonUtils.isEmpty(containers)) {
@@ -2661,6 +2851,44 @@ public final class DBUtils {
             }
         }
         return result;
+    }
+
+    /**
+     * Connects through the UI service when available, or directly otherwise.
+     * Service connection errors are thrown; the result distinguishes cancellation
+     * from a direct connection that did not complete and provides an error for
+     * a service connection that did not report a failure.
+     */
+    @NotNull
+    public static ConnectionAttempt connectDataSourceIfNeeded(
+        @NotNull DBRProgressMonitor monitor,
+        @NotNull DBPDataSourceContainer dataSource
+    ) throws DBException {
+        if (dataSource.isConnected()) {
+            return new ConnectionAttempt(true, false, null);
+        }
+        DBServiceConnections serviceConnections = DBWorkbench.getService(DBServiceConnections.class);
+        if (serviceConnections == null) {
+            return new ConnectionAttempt(dataSource.connect(monitor, true, true), false, null);
+        }
+        AtomicReference<IStatus> connectionStatus = new AtomicReference<>();
+        serviceConnections.initConnection(monitor, dataSource, connectionStatus::set);
+        IStatus status = connectionStatus.get();
+        if (status != null && !status.isOK() && status.getSeverity() != IStatus.CANCEL) {
+            throw new DBException(status.getMessage(), status.getException());
+        }
+        if (dataSource.isConnected()) {
+            return new ConnectionAttempt(true, false, null);
+        }
+        if (status != null && status.getSeverity() == IStatus.CANCEL) {
+            return new ConnectionAttempt(false, true, null);
+        }
+        return new ConnectionAttempt(false, false, new DBException(
+            status == null ? "Connection to '" + dataSource.getName() + "' failed" : status.getMessage(),
+            status == null ? null : status.getException()));
+    }
+
+    public record ConnectionAttempt(boolean connected, boolean canceled, @Nullable DBException error) {
     }
 
     public static boolean initDataSource(
@@ -2716,7 +2944,7 @@ public final class DBUtils {
         try (DBCStatement dbStatement = makeStatement(source, session, DBCStatementType.SCRIPT, query, 0, 0)) {
             if (dbStatement.executeStatement()) {
                 try (DBCResultSet rs = dbStatement.openResultSet()) {
-                    if (rs.nextRow()) {
+                    if (rs != null && rs.nextRow()) {
                         List<? extends DBCAttributeMetaData> resultAttrs = rs.getMeta().getAttributes();
                         Object countValue = null;
                         if (resultAttrs.size() == 1) {
@@ -2764,7 +2992,8 @@ public final class DBUtils {
         StringTokenizer st = new StringTokenizer(arrayString, ",", false);
         while (st.hasMoreTokens()) {
             String token = st.nextToken().trim();
-            if (token.startsWith("\"") && token.endsWith("\"")) {
+            // A lone quote (e.g. left after splitting a quoted element that contains a comma) must stay as is
+            if (token.length() > 1 && token.startsWith("\"") && token.endsWith("\"")) {
                 token = token.substring(1, token.length() - 1);
             }
             items.add(token);

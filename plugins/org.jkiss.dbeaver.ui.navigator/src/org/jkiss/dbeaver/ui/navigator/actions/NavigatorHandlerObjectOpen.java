@@ -1,6 +1,6 @@
 /*
  * DBeaver - Universal Database Manager
- * Copyright (C) 2010-2025 DBeaver Corp and others
+ * Copyright (C) 2010-2026 DBeaver Corp and others
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -23,10 +23,7 @@ import org.eclipse.jface.viewers.ISelection;
 import org.eclipse.jface.viewers.ISelectionProvider;
 import org.eclipse.jface.viewers.IStructuredSelection;
 import org.eclipse.osgi.util.NLS;
-import org.eclipse.ui.IEditorInput;
-import org.eclipse.ui.IEditorPart;
-import org.eclipse.ui.IEditorReference;
-import org.eclipse.ui.IWorkbenchWindow;
+import org.eclipse.ui.*;
 import org.eclipse.ui.commands.IElementUpdater;
 import org.eclipse.ui.handlers.HandlerUtil;
 import org.eclipse.ui.menus.UIElement;
@@ -140,10 +137,25 @@ public class NavigatorHandlerObjectOpen extends NavigatorHandlerObjectBase imple
         boolean activate,
         boolean connectionEditorAllowed
     ) {
+        return openEntityEditor(selectedNode, defaultPageId, defaultFolderId, attributes, workbenchWindow, activate,
+            connectionEditorAllowed, true);
+    }
+
+    @Nullable
+    public static IEditorPart openEntityEditor(
+        @NotNull DBNNode selectedNode,
+        @Nullable String defaultPageId,
+        @Nullable String defaultFolderId,
+        @Nullable Map<String, Object> attributes,
+        @NotNull IWorkbenchWindow workbenchWindow,
+        boolean activate,
+        boolean connectionEditorAllowed,
+        boolean reuseEditor
+    ) {
         if (connectionEditorAllowed && selectedNode instanceof DBNDataSource) {
             final DBPDataSourceContainer dataSourceContainer = ((DBNDataSource)selectedNode).getDataSourceContainer();
             if (dataSourceContainer.getProject().hasRealmPermission(RMConstants.PERMISSION_PROJECT_DATASOURCES_EDIT)) {
-                openConnectionEditor(workbenchWindow, dataSourceContainer);
+                openConnectionEditor(dataSourceContainer);
                 return null;
             }
         }
@@ -155,7 +167,7 @@ public class NavigatorHandlerObjectOpen extends NavigatorHandlerObjectBase imple
                 selectedNode = selectedNode.getParentNode();
             }
 
-            IEditorPart editor = findEntityEditor(workbenchWindow, selectedNode);
+            IEditorPart editor = reuseEditor ? findEntityEditor(workbenchWindow, selectedNode) : null;
             if (editor != null) {
                 boolean settingsChanged = false;
                 IEditorInput editorInput = editor.getEditorInput();
@@ -176,8 +188,8 @@ public class NavigatorHandlerObjectOpen extends NavigatorHandlerObjectBase imple
                     }
                 }
                 if (settingsChanged) {
-                    if (editor instanceof IRefreshablePart) {
-                        ((IRefreshablePart) editor).refreshPart(selectedNode, true);
+                    if (editor instanceof IRefreshablePart refreshablePart) {
+                        refreshablePart.refreshPart(selectedNode, true);
                     }
                 }
                 if (workbenchWindow.getActivePage().getActiveEditor() != editor || activate) {
@@ -204,21 +216,26 @@ public class NavigatorHandlerObjectOpen extends NavigatorHandlerObjectBase imple
                         }
                         ObjectEditorInput objectInput = new ObjectEditorInput(objectNode);
                         setInputAttributes(objectInput, defaultPageId, defaultFolderId, attributes);
-                        return workbenchWindow.getActivePage().openEditor(
+                        return openEditor(
+                            workbenchWindow,
                             objectInput,
-                            objectNode.getMeta().getEditorId());
+                            objectNode.getMeta().getEditorId(),
+                            reuseEditor);
                     } else {
                         DatabaseNodeEditorInput editorInput = new DatabaseNodeEditorInput(dnNode);
                         if (DBWorkbench.getPlatform().getPreferenceStore().getBoolean(NavigatorPreferences.NAVIGATOR_REFRESH_EDITORS_ON_OPEN)) {
                             refreshDatabaseNode(dnNode);
                         }
                         setInputAttributes(editorInput, defaultPageId, defaultFolderId, attributes);
-                        return workbenchWindow.getActivePage().openEditor(
+                        return openEditor(
+                            workbenchWindow,
                             editorInput,
-                            EntityEditor.class.getName());
+                            EntityEditor.class.getName(),
+                            reuseEditor);
                     }
                 } else {
-                    DBWorkbench.getPlatformUI().showError("No object", "Node has no associated database object");
+                    DBWorkbench.getPlatformUI().showError(
+                        UINavigatorMessages.error_no_object_title, UINavigatorMessages.error_no_object_message);
                     return null;
                 }
             } else {
@@ -230,10 +247,22 @@ public class NavigatorHandlerObjectOpen extends NavigatorHandlerObjectBase imple
         } catch (Exception ex) {
             DBWorkbench.getPlatformUI()
                 .showError(UINavigatorMessages.actions_navigator_error_dialog_open_entity_title,
-                    "Can't open entity '" + selectedNode.getNodeDisplayName() + "'",
+                    NLS.bind(UINavigatorMessages.error_open_object_message, selectedNode.getNodeDisplayName()),
                     ex);
             return null;
         }
+    }
+
+    @Nullable
+    private static IEditorPart openEditor(
+        @NotNull IWorkbenchWindow workbenchWindow,
+        @NotNull IEditorInput input,
+        @NotNull String editorId,
+        boolean reuseEditor
+    ) throws PartInitException {
+        return reuseEditor
+            ? workbenchWindow.getActivePage().openEditor(input, editorId)
+            : workbenchWindow.getActivePage().openEditor(input, editorId, true, IWorkbenchPage.MATCH_NONE);
     }
 
     public static IEditorPart findEntityEditor(IWorkbenchWindow workbenchWindow, DBNNode node) {
@@ -249,12 +278,12 @@ public class NavigatorHandlerObjectOpen extends NavigatorHandlerObjectBase imple
                 } catch (Throwable e) {
                     continue;
                 }
-                if (editorInput instanceof INavigatorEditorInput) {
+                if (editorInput instanceof INavigatorEditorInput nei) {
                     boolean matches;
-                    if (editorInput instanceof DatabaseLazyEditorInput) {
-                        matches = node.getNodeUri().equals(((DatabaseLazyEditorInput) editorInput).getNodePath());
+                    if (editorInput instanceof DatabaseLazyEditorInput lei) {
+                        matches = node.getNodeUri().equals(lei.getNodePath());
                     } else {
-                        matches = ((INavigatorEditorInput) editorInput).getNavigatorNode() == node;
+                        matches = nei.getNavigatorNode() == node;
                     }
                     if (matches) {
                         return ref.getEditor(true);
@@ -279,14 +308,19 @@ public class NavigatorHandlerObjectOpen extends NavigatorHandlerObjectBase imple
         });
     }
 
-    public static void openConnectionEditor(IWorkbenchWindow workbenchWindow, DBPDataSourceContainer dataSourceContainer) {
+    public static void openConnectionEditor(DBPDataSourceContainer dataSourceContainer) {
         UIServiceConnections serviceConnections = DBWorkbench.getService(UIServiceConnections.class);
         if (serviceConnections != null) {
             serviceConnections.openConnectionEditor(dataSourceContainer, null);
         }
     }
 
-    private static boolean setInputAttributes(DatabaseEditorInput<?> editorInput, String defaultPageId, String defaultFolderId, Map<String, Object> attributes) {
+    private static boolean setInputAttributes(
+        @NotNull DatabaseEditorInput<?> editorInput,
+        @Nullable String defaultPageId,
+        @Nullable String defaultFolderId,
+        @Nullable Map<String, Object> attributes
+    ) {
         boolean changed = false;
         if (defaultFolderId != null && !CommonUtils.equalObjects(defaultFolderId, editorInput.getDefaultFolderId())) {
             editorInput.setDefaultFolderId(defaultFolderId);

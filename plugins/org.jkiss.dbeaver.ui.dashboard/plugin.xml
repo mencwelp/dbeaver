@@ -152,7 +152,7 @@
                         <iterate operator="and">
                             <adapt type="org.eclipse.core.resources.IFolder">
                                 <and>
-                                    <test property="org.jkiss.dbeaver.core.resource.type" value="dashboard folder"/>
+                                    <test property="org.jkiss.dbeaver.core.resource.type" value="dashboard_folder"/>
                                     <test property="org.jkiss.dbeaver.core.global.ui.currentProjectResourceEditable"/>
                                 </and>
                             </adapt>
@@ -182,7 +182,8 @@
     </extension>
 
     <extension point="org.jkiss.dbeaver.resourceHandler">
-        <handler type="dashboard" class="org.jkiss.dbeaver.ui.dashboard.navigator.DashboardResourceHandler"/>
+        <handler type="dashboard" class="org.jkiss.dbeaver.ui.dashboard.navigator.DashboardResourceHandler"
+                 lazyFolder="true" folderTypeName="dashboard_folder"/>
     </extension>
 
     <extension point="org.eclipse.core.runtime.preferences">
@@ -223,6 +224,25 @@
         <perspectiveExtension targetID="org.jkiss.dbeaver.core.perspective">
             <newWizardShortcut id="org.jkiss.dbeaver.ui.dashboard.navigator.DashboardCreateWizard"/>
         </perspectiveExtension>
+    </extension>
+
+    <extension point="org.jkiss.dbeaver.app.config">
+        <feature
+            id="dashboards"
+            label="%feature.dashboards.label"
+            description="%feature.dashboards.description"
+            enabledByDefault="true"/>
+    </extension>
+
+    <extension point="org.eclipse.ui.activities">
+        <activity id="dbeaver.activity.dashboards" name="Dashboards Activity">
+            <enabledWhen>
+                <test property="org.jkiss.dbeaver.app.config.isFeatureEnabled" value="dashboards"/>
+            </enabledWhen>
+        </activity>
+
+        <activityPatternBinding activityId="dbeaver.activity.dashboards" pattern="org\.jkiss\.dbeaver\.ui\.dashboard.*"/>
+        <activityPatternBinding activityId="dbeaver.activity.dashboards" pattern="org\.jkiss\.dbeaver\.dashboard\.ui.*"/>
     </extension>
 
 </plugin>

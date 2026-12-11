@@ -30,6 +30,7 @@ import org.jkiss.dbeaver.DBException;
 import org.jkiss.dbeaver.model.exec.DBCExecutionContext;
 import org.jkiss.dbeaver.model.qm.QMQueryFilter;
 import org.jkiss.dbeaver.runtime.DBWorkbench;
+import org.jkiss.dbeaver.ui.controls.resultset.internal.ResultSetMessages;
 import org.jkiss.dbeaver.ui.UIIcon;
 import org.jkiss.dbeaver.ui.UIUtils;
 import org.jkiss.dbeaver.ui.controls.ListContentProvider;
@@ -88,7 +89,6 @@ final class ResultSetFilterDialog extends AbstractPopupPanel {
             public boolean select(@NotNull Viewer viewer, @NotNull Object parentElement, @NotNull Object element) {
                 var filter = (QMQueryFilter) element;
                 var criteria = searchText.getText().trim();
-                persistFilter(filter);
                 return criteria.isEmpty()
                     || StringUtils.containsIgnoreCase(filter.text(), criteria)
                     || (filter.title() != null && StringUtils.containsIgnoreCase(filter.title(), criteria));
@@ -125,7 +125,7 @@ final class ResultSetFilterDialog extends AbstractPopupPanel {
             })
         );
 
-        closeOnFocusLost(searchText, toolBar, viewer.getTable());
+        closeOnFocusLost();
 
         return composite;
     }
@@ -178,9 +178,9 @@ final class ResultSetFilterDialog extends AbstractPopupPanel {
         titleColumn.setEditingSupport(new TextGetSetEditingSupport<QMQueryFilter>(viewer,
             f -> CommonUtils.notEmpty(f.title()),
             (f, s) -> {
-                if (f != null && !CommonUtils.isEmpty(s)) {
+                if (f != null) {
                     f.setTitle(s);
-                    persistFilter(f);
+                    UIUtils.asyncExec(() -> persistFilter(f));
                 }
         }));
 
@@ -237,7 +237,7 @@ final class ResultSetFilterDialog extends AbstractPopupPanel {
         try {
             filterManager.saveQueryFilterValue(executionContext, filter);
         } catch (DBException e) {
-            DBWorkbench.getPlatformUI().showError("Save filter failed", null, e);
+            DBWorkbench.getPlatformUI().showError(ResultSetMessages.error_save_filter_title, null, e);
         }
     }
 
@@ -245,7 +245,7 @@ final class ResultSetFilterDialog extends AbstractPopupPanel {
         try {
             filterManager.deleteQueryFilterValue(executionContext, filter);
         } catch (DBException e) {
-            DBWorkbench.getPlatformUI().showError("Save filter failed", null, e);
+            DBWorkbench.getPlatformUI().showError(ResultSetMessages.error_save_filter_title, null, e);
         }
     }
 

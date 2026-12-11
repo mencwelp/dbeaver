@@ -49,11 +49,15 @@ import org.jkiss.utils.CommonUtils;
 import org.osgi.framework.Version;
 
 import java.io.IOException;
+import java.lang.reflect.Method;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class ClickhouseDataSource extends GenericDataSource {
 
@@ -61,6 +65,16 @@ public class ClickhouseDataSource extends GenericDataSource {
 
     private static Map<String, String> dataTypeMap = new HashMap<>();
     private final TableEnginesCache engineCache = new TableEnginesCache();
+    // output_format_binary_write_json_as_string was introduced in ClickHouse 24.10.
+    private static final Version JSON_AS_STRING_MIN_VERSION = new Version(24, 10, 0);
+    // Vendor builds (e.g. Altinity's 26.8.39.20001.altinityantalya) append a suffix to the version
+    // returned by VERSION(), which OSGi Version rejects because qualifiers may not contain dots.
+    private static final Pattern SERVER_VERSION_PATTERN = Pattern.compile("\\d+(?:\\.\\d+){0,2}");
+    // Driver methods used to enable JSON-as-string serialization. Resolved once (the driver class does not
+    // change during a data source's lifetime) and reused, so we don't re-resolve on every connection.
+    private Method getDefaultQuerySettingsMethod;
+    private Method serverSettingMethod;
+    private Method setDefaultQuerySettingsMethod;
 
     static {
         dataTypeMap.put(String.class.getName(), "String");
@@ -91,8 +105,12 @@ public class ClickhouseDataSource extends GenericDataSource {
 
     @NotNull
     @Override
-    protected Properties getAllConnectionProperties(@NotNull DBRProgressMonitor monitor, @NotNull JDBCExecutionContext   context, @NotNull
-    String purpose, @NotNull DBPConnectionConfiguration connectionInfo) throws DBCException {
+    protected Properties getAllConnectionProperties(
+        @NotNull DBRProgressMonitor monitor,
+        @Nullable JDBCExecutionContext context,
+        @NotNull String purpose,
+        @NotNull DBPConnectionConfiguration connectionInfo
+    ) throws DBCException {
         Properties properties = super.getAllConnectionProperties(monitor, context, purpose, connectionInfo);
         if (!CommonUtils.toBoolean(properties.getProperty(ClickhouseConstants.PROP_USE_SERVER_TIME_ZONE)) &&
             !CommonUtils.toBoolean(properties.getProperty(ClickhouseConstants.PROP_USE_TIME_ZONE))
@@ -176,7 +194,7 @@ public class ClickhouseDataSource extends GenericDataSource {
 
     // Canceling
     @Override
-    public void cancelStatementExecute(DBRProgressMonitor monitor, JDBCStatement statement) throws DBException {
+    public void cancelStatementExecute(@NotNull DBRProgressMonitor monitor, @NotNull JDBCStatement statement) throws DBException {
         try {
 
             super.cancelStatementExecute(monitor, statement);
@@ -211,8 +229,9 @@ public class ClickhouseDataSource extends GenericDataSource {
         if (databaseVersion == null) {
             try {
                 String version = JDBCUtils.executeQuery(session, "SELECT VERSION()");
-                if (version != null) {
-                    databaseVersion = new Version(version);
+                Version serverVersion = parseServerVersion(version);
+                if (serverVersion != null) {
+                    databaseVersion = serverVersion;
                 }
             } catch (Throwable e) {
                 log.error("Error determining server version", e);
@@ -221,6 +240,34 @@ public class ClickhouseDataSource extends GenericDataSource {
                 super.readDatabaseServerVersion(session, metaData);
             }
         }
+    }
+
+    /**
+     * Parses the leading {@code major[.minor[.patch]]} of a server version string, so that vendor
+     * suffixes (e.g. Altinity's {@code 26.8.39.20001.altinityantalya}) do not break the parsing.
+     *
+     * @return the parsed version or {@code null} if the string does not start with a version number
+     */
+    @Nullable
+    static Version parseServerVersion(@Nullable String versionString) {
+        if (CommonUtils.isEmpty(versionString)) {
+            return null;
+        }
+        Matcher matcher = SERVER_VERSION_PATTERN.matcher(versionString.trim());
+        if (!matcher.lookingAt()) {
+            return null;
+        }
+        try {
+            return Version.parseVersion(matcher.group());
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    @Nullable
+    @Override
+    public DBSDataType getLocalDataType(@Nullable String typeName) {
+        return super.getLocalDataType(ClickhouseTypeParser.getTypeNameWithoutModifiers(typeName));
     }
 
     @Nullable
@@ -258,8 +305,9 @@ public class ClickhouseDataSource extends GenericDataSource {
         }
     }
 
+    @NotNull
     @Override
-    protected DBPDataSourceInfo createDataSourceInfo(DBRProgressMonitor monitor, @NotNull JDBCDatabaseMetaData metaData) {
+    protected DBPDataSourceInfo createDataSourceInfo(@NotNull DBRProgressMonitor monitor, @NotNull JDBCDatabaseMetaData metaData) {
         return new ClickhouseDataSourceInfo(metaData);
     }
 
@@ -311,6 +359,10 @@ public class ClickhouseDataSource extends GenericDataSource {
             return DBPDataKind.ARRAY;
         } else if (typeName.startsWith(ClickhouseConstants.DATA_TYPE_TUPLE)) {
             return DBPDataKind.STRUCT;
+        } else if (ClickhouseTypeParser.isScalarJsonType(typeName)) {
+            // Render JSON columns through the JSON content viewer/editor (see ClickhouseJSONValueHandler).
+            // Collection types retain their own data kinds and handlers.
+            return DBPDataKind.CONTENT;
         }
         return super.resolveDataKind(typeName, valueType);
     }
@@ -370,6 +422,78 @@ public class ClickhouseDataSource extends GenericDataSource {
             }
         }
 
+        enableJsonStringSerialization(connection);
+
         return connection;
+    }
+
+    /**
+     * Makes the driver serialize {@code JSON} columns as canonical JSON strings, so that
+     * {@code getString()} returns valid JSON instead of a flattened {@code java.util.Map}. This is what
+     * lets the JSON content viewer/editor render those columns (see {@code ClickhouseJSONValueHandler}).
+     * <p>
+     * The {@code output_format_binary_write_json_as_string} setting is applied through the driver's own
+     * default query settings rather than a {@code SET} statement: a server-side {@code SET} changes the
+     * wire format without the driver knowing, which desynchronizes its binary reader. The setting is only
+     * applied when the server actually exposes it, so connecting to servers that predate it is unaffected.
+     */
+    private void enableJsonStringSerialization(@NotNull Connection connection) {
+        if (!isJsonStringSerializationSupported(connection) || isReadOnlySession(connection)) {
+            return;
+        }
+        try {
+            if (getDefaultQuerySettingsMethod == null) {
+                getDefaultQuerySettingsMethod = connection.getClass()
+                    .getMethod(ClickhouseConstants.DRIVER_GET_DEFAULT_QUERY_SETTINGS_METHOD);
+            }
+            Object querySettings = getDefaultQuerySettingsMethod.invoke(connection);
+            if (serverSettingMethod == null) {
+                serverSettingMethod = querySettings.getClass()
+                    .getMethod(ClickhouseConstants.DRIVER_SERVER_SETTING_METHOD, String.class, String.class);
+                setDefaultQuerySettingsMethod = connection.getClass()
+                    .getMethod(ClickhouseConstants.DRIVER_SET_DEFAULT_QUERY_SETTINGS_METHOD, querySettings.getClass());
+            }
+            serverSettingMethod.invoke(querySettings, ClickhouseConstants.SETTING_JSON_AS_STRING, "1");
+            setDefaultQuerySettingsMethod.invoke(connection, querySettings);
+        } catch (Throwable e) {
+            log.debug("Can't enable JSON string serialization for ClickHouse JSON columns", e);
+        }
+    }
+
+    /**
+     * Whether the connected server is new enough to expose the
+     * {@code output_format_binary_write_json_as_string} setting (introduced in ClickHouse 24.10). The
+     * version is taken from the already-open connection, so it is available even for the very first
+     * connection (before the data source caches the server version) and needs no access to
+     * {@code system.settings}, which may be restricted or fail for some users.
+     */
+    private boolean isJsonStringSerializationSupported(@NotNull Connection connection) {
+        try {
+            String serverVersion = connection.getMetaData().getDatabaseProductVersion();
+            Version version = parseServerVersion(serverVersion);
+            if (version == null) {
+                log.debug("Can't determine ClickHouse server version for JSON rendering: " + serverVersion);
+                return false;
+            }
+            return version.compareTo(JSON_AS_STRING_MIN_VERSION) >= 0;
+        } catch (Throwable e) {
+            log.debug("Can't determine ClickHouse server version for JSON rendering", e);
+            return false;
+        }
+    }
+
+    /**
+     * With {@code readonly=1} the server rejects any setting change, so forcing
+     * {@code output_format_binary_write_json_as_string} would fail every query.
+     */
+    private boolean isReadOnlySession(@NotNull Connection connection) {
+        try (Statement stmt = connection.createStatement()) {
+            try (ResultSet rs = stmt.executeQuery("SELECT getSetting('readonly') = 1")) { //$NON-NLS-1$
+                return rs.next() && rs.getBoolean(1);
+            }
+        } catch (Throwable e) {
+            log.debug("Can't determine ClickHouse readonly mode", e);
+            return false;
+        }
     }
 }

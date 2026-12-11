@@ -34,6 +34,7 @@ import org.eclipse.swt.dnd.FileTransfer;
 import org.eclipse.swt.widgets.*;
 import org.eclipse.ui.handlers.HandlerUtil;
 import org.jkiss.code.NotNull;
+import org.jkiss.code.Nullable;
 import org.jkiss.dbeaver.DBException;
 import org.jkiss.dbeaver.Log;
 import org.jkiss.dbeaver.model.app.DBPProject;
@@ -82,7 +83,7 @@ public class NavigatorHandlerObjectCreateCopy extends NavigatorHandlerObjectCrea
         if (curNode == null) {
             return null;
         }
-        DBPProject toProject = curNode.getOwnerProject();
+        DBPProject toProject = curNode.getOwnerProjectOrNull();
         Clipboard clipboard = new Clipboard(Display.getDefault());
         List<String> failedToPasteResources = new LinkedList<>();
         try {
@@ -90,10 +91,8 @@ public class NavigatorHandlerObjectCreateCopy extends NavigatorHandlerObjectCrea
             Collection<DBNNode> cbNodes = (Collection<DBNNode>) clipboard.getContents(TreeNodeTransfer.getInstance());
             if (cbNodes != null) {
                 for (DBNNode nodeObject : cbNodes) {
-                    if (nodeObject instanceof DBNResource && curNode instanceof DBNResource) {
-                        if (!toProject.hasRealmPermission(RMConstants.PERMISSION_PROJECT_RESOURCE_EDIT)) {
+                    if (nodeObject instanceof DBNResource && curNode instanceof DBNResource && !hasPermission(toProject)) {
                             failedToPasteResources.add(nodeObject.getName());
-                        }
                     }
                 }
                 if (failedToPasteResources.isEmpty()) {
@@ -104,7 +103,8 @@ public class NavigatorHandlerObjectCreateCopy extends NavigatorHandlerObjectCrea
                                 return null;
                             });
                         } catch (DBException e) {
-                            DBWorkbench.getPlatformUI().showError("Paste error", "Can't paste nodes", e);
+                            DBWorkbench.getPlatformUI().showError(
+                                UINavigatorMessages.error_paste_title, UINavigatorMessages.error_paste_nodes_message, e);
                             failedToPasteResources.addAll(cbNodes.stream().map(DBNNode::getNodeDisplayName).toList());
                         }
                     } else {
@@ -118,7 +118,8 @@ public class NavigatorHandlerObjectCreateCopy extends NavigatorHandlerObjectCrea
                                         return null;
                                     });
                                 } catch (DBException e) {
-                                    DBWorkbench.getPlatformUI().showError("Paste error", "Can't paste node '" + nodeObject.getName() + "'", e);
+                                    DBWorkbench.getPlatformUI().showError(UINavigatorMessages.error_paste_title,
+                                        NLS.bind(UINavigatorMessages.error_paste_node_message, nodeObject.getName()), e);
                                     failedToPasteResources.add(nodeObject.getName());
                                 }
                             } else {
@@ -132,10 +133,8 @@ public class NavigatorHandlerObjectCreateCopy extends NavigatorHandlerObjectCrea
                 if (files != null) {
                     for (String fileName : files) {
                         final File file = new File(fileName);
-                        if (file.exists()) {
-                            if (!toProject.hasRealmPermission(RMConstants.PERMISSION_PROJECT_RESOURCE_EDIT)) {
+                        if (file.exists() && !hasPermission(toProject)) {
                                 failedToPasteResources.add(fileName);
-                            }
                         }
                     }
                     if (failedToPasteResources.isEmpty()) {
@@ -159,7 +158,7 @@ public class NavigatorHandlerObjectCreateCopy extends NavigatorHandlerObjectCrea
                     UINavigatorMessages.failed_to_paste_due_to_permissions_title,
                     NLS.bind(
                         UINavigatorMessages.failed_to_paste_due_to_permissions_message,
-                        toProject.getDisplayName(),
+                        toProject != null ? toProject.getDisplayName() : UINavigatorMessages.error_owner_project_not_found,
                         String.join(",\n", failedToPasteResources)
                     )
                 );
@@ -169,6 +168,10 @@ public class NavigatorHandlerObjectCreateCopy extends NavigatorHandlerObjectCrea
         }
 
         return null;
+    }
+
+    private boolean hasPermission(@Nullable DBPProject toProject) {
+        return toProject != null && toProject.hasRealmPermission(RMConstants.PERMISSION_PROJECT_RESOURCE_EDIT);
     }
 
     private void pastNodeToResource(@NotNull DBRProgressMonitor monitor, @NotNull DBNResource currentNode, @NotNull DBNNode nodeToPaste)
@@ -197,7 +200,8 @@ public class NavigatorHandlerObjectCreateCopy extends NavigatorHandlerObjectCrea
                 }
             });
         } catch (InvocationTargetException e) {
-            DBWorkbench.getPlatformUI().showError("Copy error", "Error copying resource", e.getTargetException());
+            DBWorkbench.getPlatformUI().showError(
+                UINavigatorMessages.error_copy_title, UINavigatorMessages.error_copy_resource_message, e.getTargetException());
         } catch (InterruptedException e) {
             // ignore
         }
@@ -264,7 +268,8 @@ public class NavigatorHandlerObjectCreateCopy extends NavigatorHandlerObjectCrea
                 }
             });
         } catch (InvocationTargetException e) {
-            DBWorkbench.getPlatformUI().showError("Copy error", "Error copying resource", e.getTargetException());
+            DBWorkbench.getPlatformUI().showError(
+                UINavigatorMessages.error_copy_title, UINavigatorMessages.error_copy_resource_message, e.getTargetException());
         } catch (InterruptedException e) {
             // ignore
         }

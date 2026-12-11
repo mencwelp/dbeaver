@@ -1,6 +1,6 @@
 /*
  * DBeaver - Universal Database Manager
- * Copyright (C) 2010-2025 DBeaver Corp and others
+ * Copyright (C) 2010-2026 DBeaver Corp and others
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -21,7 +21,9 @@ import org.eclipse.core.commands.ExecutionEvent;
 import org.eclipse.core.commands.ExecutionException;
 import org.eclipse.core.runtime.IStatus;
 import org.eclipse.core.runtime.Status;
+import org.eclipse.core.runtime.jobs.IJobChangeEvent;
 import org.eclipse.core.runtime.jobs.Job;
+import org.eclipse.core.runtime.jobs.JobChangeAdapter;
 import org.eclipse.jface.dialogs.IDialogConstants;
 import org.eclipse.jface.viewers.ISelection;
 import org.eclipse.jface.viewers.IStructuredSelection;
@@ -31,8 +33,11 @@ import org.eclipse.ui.IEditorReference;
 import org.eclipse.ui.IWorkbenchPart;
 import org.eclipse.ui.handlers.HandlerUtil;
 import org.jkiss.code.NotNull;
+import org.jkiss.code.Nullable;
 import org.jkiss.dbeaver.DBException;
 import org.jkiss.dbeaver.Log;
+import org.jkiss.dbeaver.model.DBPDataSourceContainer;
+import org.jkiss.dbeaver.model.DBPEvent;
 import org.jkiss.dbeaver.model.navigator.*;
 import org.jkiss.dbeaver.model.runtime.AbstractJob;
 import org.jkiss.dbeaver.model.runtime.DBRProgressMonitor;
@@ -45,14 +50,27 @@ import org.jkiss.dbeaver.ui.dialogs.ConfirmationDialog;
 import org.jkiss.dbeaver.ui.editors.DatabaseEditorInput;
 import org.jkiss.dbeaver.ui.editors.IDatabaseEditor;
 import org.jkiss.dbeaver.ui.editors.IDatabaseEditorInput;
+import org.jkiss.dbeaver.ui.internal.UINavigatorMessages;
 import org.jkiss.dbeaver.ui.navigator.INavigatorModelView;
 import org.jkiss.dbeaver.ui.navigator.NavigatorPreferences;
 import org.jkiss.dbeaver.utils.GeneralUtils;
 
 import java.util.*;
+import java.util.function.BiConsumer;
 
 public class NavigatorHandlerRefresh extends AbstractHandler {
     private static final Log log = Log.getLog(NavigatorHandlerRefresh.class);
+
+    private static final Set<String> ACTIVE_REFRESH_KEYS = new HashSet<>();
+    private static final List<PendingRefresh> PENDING_REFRESHES = new ArrayList<>();
+
+    private record PendingRefresh(
+        List<DBNNode> nodes,
+        Set<String> keys,
+        @Nullable BiConsumer<DBRProgressMonitor, Collection<DBNNode>> completionHandler,
+        boolean userInitiated
+    ) {
+    }
 
     public NavigatorHandlerRefresh() {
 
@@ -149,74 +167,180 @@ public class NavigatorHandlerRefresh extends AbstractHandler {
 
     public static boolean refreshNavigator(final Collection<? extends DBNNode> refreshObjects)
     {
+        return refreshNavigator(refreshObjects, null);
+    }
+
+    /**
+     * Schedules a coordinated navigator refresh. The completion handler runs only after at least one navigator node
+     * was refreshed successfully. SQL metadata refresh uses this hook to update execution-context defaults only after
+     * the corresponding navigator metadata has been reloaded successfully.
+     */
+    public static boolean refreshNavigator(
+        final Collection<? extends DBNNode> refreshObjects,
+        @Nullable BiConsumer<DBRProgressMonitor, Collection<DBNNode>> completionHandler
+    )
+    {
+        return refreshNavigator(refreshObjects, completionHandler, true);
+    }
+
+    public static boolean refreshNavigator(
+        final Collection<? extends DBNNode> refreshObjects,
+        @Nullable BiConsumer<DBRProgressMonitor, Collection<DBNNode>> completionHandler,
+        boolean userInitiated
+    )
+    {
+        List<DBNNode> nodes = new ArrayList<>(refreshObjects);
+        Set<String> keys = new LinkedHashSet<>(nodes.size());
+        for (DBNNode node : nodes) {
+            keys.add(getRefreshKey(node));
+        }
+        synchronized (PENDING_REFRESHES) {
+            if (userInitiated && completionHandler == null && PENDING_REFRESHES.stream().anyMatch(pending ->
+                pending.userInitiated && pending.completionHandler == null &&
+                    new HashSet<>(pending.nodes).equals(new HashSet<>(nodes)))) {
+                // Repeated manual refreshes need at most one pending run; callback-bearing DDL requests must all run.
+                return true;
+            }
+            PENDING_REFRESHES.add(new PendingRefresh(nodes, keys, completionHandler, userInitiated));
+            schedulePendingRefreshes();
+        }
+        return true;
+    }
+
+    // Keep every request until its keys are available; a running refresh can predate a later DDL.
+    private static void schedulePendingRefreshes() {
+        Set<String> blockedKeys = new HashSet<>();
+        for (Iterator<PendingRefresh> iterator = PENDING_REFRESHES.iterator(); iterator.hasNext(); ) {
+            PendingRefresh pending = iterator.next();
+            if (pending.keys.stream().anyMatch(key -> ACTIVE_REFRESH_KEYS.contains(key) || blockedKeys.contains(key))) {
+                blockedKeys.addAll(pending.keys);
+                continue;
+            }
+            ACTIVE_REFRESH_KEYS.addAll(pending.keys);
+            iterator.remove();
+            scheduleRefresh(pending);
+        }
+    }
+
+    private static void scheduleRefresh(@NotNull PendingRefresh pending) {
+        List<DBNNode> nodesToRefresh = pending.nodes;
+        BiConsumer<DBRProgressMonitor, Collection<DBNNode>> completionHandler = pending.completionHandler;
         Job refreshJob = new AbstractJob("Refresh navigator object(s)") {
             @NotNull
             @Override
             protected IStatus run(@NotNull DBRProgressMonitor monitor) {
-                monitor.beginTask("Refresh objects", refreshObjects.size());
-                Set<DBNNode> refreshedSet = new HashSet<>();
-                for (DBNNode node : refreshObjects) {
-                    if (node.isDisposed() || node.isLocked()) {
-                        // Skip locked nodes
-                        continue;
-                    }
-                    if (monitor.isCanceled()) {
-                        break;
-                    }
-                    // Check this node was already refreshed
-                    if (!refreshedSet.isEmpty()) {
-                        boolean skip = false;
-                        for (DBNNode refreshed : refreshedSet) {
-                            if (node == refreshed || node.isChildOf(refreshed)) {
-                                skip = true;
-                                break;
-                            }
-                        }
-                        if (skip) {
+                try {
+                    monitor.beginTask("Refresh objects", nodesToRefresh.size());
+                    Set<DBNNode> refreshedSet = new HashSet<>();
+                    for (DBNNode node : nodesToRefresh) {
+                        if (node.isDisposed() || node.isLocked()) {
+                            // Skip locked nodes
                             continue;
                         }
-                    }
-                    // Check for dirty editor (some local changes) and ask for confirmation
-                    if (node instanceof DBNDatabaseFolder && !(node.getParentNode() instanceof DBNDatabaseFolder) && node.getParentNode() instanceof DBNDatabaseNode) {
-                        // USe parent if this node is a folder
-                        node = node.getParentNode();
-                    }
+                        if (monitor.isCanceled()) {
+                            break;
+                        }
+                        // Check this node was already refreshed
+                        if (!refreshedSet.isEmpty()) {
+                            boolean skip = false;
+                            for (DBNNode refreshed : refreshedSet) {
+                                if (node == refreshed || node.isChildOf(refreshed)) {
+                                    skip = true;
+                                    break;
+                                }
+                            }
+                            if (skip) {
+                                continue;
+                            }
+                        }
+                        // Check for dirty editor (some local changes) and ask for confirmation
+                        if (node instanceof DBNDatabaseFolder && !(node.getParentNode() instanceof DBNDatabaseFolder) && node.getParentNode() instanceof DBNDatabaseNode) {
+                            // USe parent if this node is a folder
+                            node = node.getParentNode();
+                        }
 
-//                    if (!showConfirmation(node)) {
-//                        continue;
-//                    }
-                    setName("Refresh '" + node.getNodeDisplayName() + "'...");
-                    try {
-                        DBNNode refreshed = node.refreshNode(monitor, DBNEvent.FORCE_REFRESH);
-                        if (refreshed != null) {
-                            refreshedSet.add(refreshed);
-                            Throwable lastLoadError = refreshed.getLastLoadError();
-                            if (lastLoadError != null) {
-                                throw lastLoadError;
+    //                    if (!showConfirmation(node)) {
+    //                        continue;
+    //                    }
+                        setName("Refresh '" + node.getNodeDisplayName() + "'...");
+                        try {
+                            DBNNode refreshed = node.refreshNode(monitor, DBNEvent.FORCE_REFRESH);
+                            if (refreshed != null) {
+                                Throwable lastLoadError = refreshed.getLastLoadError();
+                                if (lastLoadError != null) {
+                                    throw lastLoadError;
+                                }
+                                refreshedSet.add(refreshed);
                             }
                         }
+                        catch (Throwable ex) {
+                            if (node instanceof DBNDataSource) {
+                                try {
+                                    log.info("Unable to refresh datasource, disconnecting");
+                                    ((DBNDataSource) node).getDataSourceContainer().disconnect(monitor);
+                                } catch (DBException e) {
+                                    log.warn("Unable to disconnect from datasource");
+                                }
+                            }
+                            DBWorkbench.getPlatformUI().showError(
+                                UINavigatorMessages.error_refresh_title, UINavigatorMessages.error_refresh_node_message, ex);
+                        }
+                        monitor.worked(1);
                     }
-                    catch (Throwable ex) {
-                        if (node instanceof DBNDataSource) {
+                    if (!refreshedSet.isEmpty()) {
+                        if (completionHandler != null) {
                             try {
-                                log.info("Unable to refresh datasource, disconnecting");
-                                ((DBNDataSource) node).getDataSourceContainer().disconnect(monitor);
-                            } catch (DBException e) {
-                                log.warn("Unable to disconnect from datasource");
+                                completionHandler.accept(monitor, Collections.unmodifiableSet(refreshedSet));
+                            } catch (Throwable e) {
+                                log.error("Error completing navigator refresh", e);
                             }
                         }
-                        DBWorkbench.getPlatformUI().showError("Refresh", "Error refreshing node", ex);
+                        Set<DBPDataSourceContainer> refreshedDataSources = new HashSet<>();
+                        for (DBNNode refreshedNode : refreshedSet) {
+                            DBNDataSource dataSourceNode = DBNDataSource.getDataSourceNode(refreshedNode);
+                            if (dataSourceNode != null && !(refreshedNode instanceof DBNDataSource)) {
+                                refreshedDataSources.add(dataSourceNode.getDataSourceContainer());
+                            }
+                        }
+                        for (DBPDataSourceContainer dataSource : refreshedDataSources) {
+                            dataSource.fireEvent(new DBPEvent(
+                                DBPEvent.Action.OBJECT_UPDATE,
+                                dataSource,
+                                DBPEvent.METADATA_REFRESH
+                            ));
+                        }
                     }
-                    monitor.worked(1);
+                    return Status.OK_STATUS;
+                } finally {
+                    monitor.done();
                 }
-                monitor.done();
-                return Status.OK_STATUS;
             }
         };
-        refreshJob.setUser(true);
+        refreshJob.addJobChangeListener(new JobChangeAdapter() {
+            @Override
+            public void done(IJobChangeEvent event) {
+                synchronized (PENDING_REFRESHES) {
+                    ACTIVE_REFRESH_KEYS.removeAll(pending.keys);
+                    schedulePendingRefreshes();
+                }
+            }
+        });
+        refreshJob.setUser(pending.userInitiated);
+        refreshJob.setSystem(!pending.userInitiated);
         refreshJob.schedule();
+    }
 
-        return true;
+    @NotNull
+    private static String getRefreshKey(@NotNull DBNNode node) {
+        if (node instanceof DBNDatabaseFolder && !(node.getParentNode() instanceof DBNDatabaseFolder)
+            && node.getParentNode() instanceof DBNDatabaseNode parentNode) {
+            node = parentNode;
+        }
+        DBNDataSource dataSourceNode = DBNDataSource.getDataSourceNode(node);
+        if (dataSourceNode != null) {
+            return "ds:" + dataSourceNode.getDataSourceContainer().getId();
+        }
+        return "node:" + node.getNodeUri();
     }
 
     private static boolean showConfirmation(DBNNode node) {

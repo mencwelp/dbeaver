@@ -36,6 +36,7 @@ import org.eclipse.jface.viewers.ViewerCell;
 import org.eclipse.swt.SWT;
 import org.eclipse.swt.custom.StyledText;
 import org.eclipse.swt.events.*;
+import org.eclipse.swt.events.SelectionListener;
 import org.eclipse.swt.graphics.*;
 import org.eclipse.swt.layout.FillLayout;
 import org.eclipse.swt.layout.GridData;
@@ -70,12 +71,14 @@ import org.jkiss.dbeaver.ui.contentassist.ContentProposalExt;
 import org.jkiss.dbeaver.ui.controls.DoubleClickMouseAdapter;
 import org.jkiss.dbeaver.ui.controls.ListContentProvider;
 import org.jkiss.dbeaver.ui.controls.StyledTextUtils;
+import org.jkiss.dbeaver.ui.controls.findandreplace.FindReplaceOverlay;
 import org.jkiss.dbeaver.ui.controls.resultset.actions.FilterResetAllPinsAction;
 import org.jkiss.dbeaver.ui.controls.resultset.actions.FilterResetAllSettingsAction;
 import org.jkiss.dbeaver.ui.controls.resultset.actions.FilterResetAllTransformersAction;
 import org.jkiss.dbeaver.ui.controls.resultset.colors.ResetAllColorAction;
 import org.jkiss.dbeaver.ui.controls.resultset.internal.ResultSetMessages;
 import org.jkiss.dbeaver.ui.controls.resultset.spreadsheet.SpreadsheetCommandHandler;
+import org.jkiss.dbeaver.ui.controls.resultset.spreadsheet.SpreadsheetPresentation;
 import org.jkiss.dbeaver.ui.css.CSSUtils;
 import org.jkiss.dbeaver.ui.css.ICSSBackgroundMimicControl;
 import org.jkiss.dbeaver.ui.editors.TextEditorUtils;
@@ -100,6 +103,23 @@ class ResultSetFilterPanel extends Composite implements IContentProposalProvider
     private static final int MIN_FILTER_TEXT_HEIGHT = 20;
     private static final int MAX_HISTORY_PANEL_HEIGHT = 200;
 
+    private final FindReplaceOverlay.EventListener findReplaceOverlayListener = new FindReplaceOverlay.EventListener() {
+        @Override
+        public void opened(@NotNull FindReplaceOverlay overlay) {
+            setFindReplaceButtonSelection(overlay);
+        }
+
+        @Override
+        public void closed(@NotNull FindReplaceOverlay overlay) {
+            setFindReplaceButtonSelection(overlay);
+        }
+
+        @Override
+        public void disposed(@NotNull FindReplaceOverlay overlay) {
+            setFindReplaceButtonSelection(overlay);
+        }
+    };
+
     @NotNull
     private final ResultSetViewer viewer;
 
@@ -121,6 +141,7 @@ class ResultSetFilterPanel extends Composite implements IContentProposalProvider
     private ToolItem filtersClearButton;
     private ToolItem historyBackButton;
     private ToolItem historyForwardButton;
+    private ToolItem openFindReplaceButton;
 
     private final Composite filterComposite;
 
@@ -280,10 +301,11 @@ class ResultSetFilterPanel extends Composite implements IContentProposalProvider
                 }
             });
             ResultSetFilterContentAdapter contentAdapter = new ResultSetFilterContentAdapter(viewer);
-            filtersProposalAdapter = ContentAssistUtils.installContentProposal(
+            filtersProposalAdapter = ContentAssistUtils.installContentProposalWithPreferences(
                 filtersText,
                 contentAdapter,
-                this);
+                this,
+                viewer::getPreferenceStore);
         }
 
         // Handle all shortcuts by filters editor, not by host editor
@@ -328,6 +350,39 @@ class ResultSetFilterPanel extends Composite implements IContentProposalProvider
                 historyForwardButton.setEnabled(false);
                 historyForwardButton.addSelectionListener(new HistoryMenuListener(historyForwardButton, false));
             }
+
+            UIUtils.createToolBarSeparator(filterToolbar, SWT.NONE);
+
+            this.openFindReplaceButton = new ToolItem(filterToolbar, SWT.CHECK | SWT.NO_FOCUS);
+            this.openFindReplaceButton.setImage(DBeaverIcons.getImage(UIIcon.FIND_REPLACE));
+            this.openFindReplaceButton.setToolTipText(ActionUtils.findCommandDescription(
+                IWorkbenchCommandConstants.EDIT_FIND_AND_REPLACE, viewer.getSite(), false
+            ));
+            this.openFindReplaceButton.addSelectionListener(SelectionListener.widgetSelectedAdapter(e -> {
+                FindReplaceOverlay currentOverlay = this.viewer.getActivePresentation().getFindReplaceOverlay();
+                if (this.openFindReplaceButton.getSelection()) {
+                    if (currentOverlay != null) {
+                        UIUtils.asyncExec(currentOverlay::open);
+                    } else {
+                        ResultSetPresentationDescriptor pd = this.viewer.getAvailablePresentations().stream()
+                            .filter(p -> p.getId().equals(SpreadsheetPresentation.PRESENTATION_ID))
+                            .findFirst().orElse(null);
+                        this.viewer.switchPresentation(pd);
+
+                        // open overlay after the presentation init events for the focus to correctly go to the search-box
+                        UIUtils.asyncExec(() -> {
+                            FindReplaceOverlay spreadsheetOverlay = this.viewer.getActivePresentation().getFindReplaceOverlay();
+                            if (spreadsheetOverlay != null) {
+                                spreadsheetOverlay.open();
+                            }
+                        });
+                    }
+                } else {
+                    if (currentOverlay != null) {
+                        UIUtils.asyncExec(currentOverlay::close);
+                    }
+                }
+            }));
         }
 
         this.addControlListener(new ControlListener() {
@@ -342,6 +397,11 @@ class ResultSetFilterPanel extends Composite implements IContentProposalProvider
             }
         });
 
+        // The companion panels copy the text background, so style their source before styling them.
+        CSSUtils.applyStyles(filtersText);
+        CSSUtils.applyStyles(filterComposite);
+        filterComposite.setBackground(filtersText.getBackground());
+
         enablePanelControls(false);
 
         this.addDisposeListener(e -> {
@@ -351,6 +411,25 @@ class ResultSetFilterPanel extends Composite implements IContentProposalProvider
             }
         });
 
+    }
+
+    void resultsetPresentationChanged(@NotNull IResultSetPresentation activePresentation) {
+        FindReplaceOverlay findReplaceOverlay = activePresentation.getFindReplaceOverlay();
+        if (findReplaceOverlay != null) {
+            findReplaceOverlay.addEventListener(this.findReplaceOverlayListener);
+            this.setFindReplaceButtonSelection(findReplaceOverlay);
+        }
+    }
+
+    private void setFindReplaceButtonSelection(@NotNull FindReplaceOverlay overlay) {
+        if (!openFindReplaceButton.isDisposed()) {
+            boolean isOpened = overlay.isOpened();
+            if (openFindReplaceButton.getSelection() != isOpened) {
+                openFindReplaceButton.setSelection(isOpened);
+            }
+        } else {
+            overlay.removeEventListener(this.findReplaceOverlayListener);
+        }
     }
 
     private boolean isImeComposing() {
@@ -558,7 +637,7 @@ class ResultSetFilterPanel extends Composite implements IContentProposalProvider
                 true
             );
         } catch (DBException e) {
-            DBWorkbench.getPlatformUI().showError("Can't set filter", "Cannot set custom filter", e);
+            DBWorkbench.getPlatformUI().showError(ResultSetMessages.error_set_filter_title, ResultSetMessages.error_set_filter_message, e);
             return;
         }
         if (currentCondition.toString().trim().equals(condition.trim())) {
@@ -815,17 +894,8 @@ class ResultSetFilterPanel extends Composite implements IContentProposalProvider
         @NotNull
         @Override
         public Control getOriginWidget() {
-            // This is a kind of hack.
-            // Because filters text is activated after some panels it is not initialized
-            // when active object panel styles are applying. So it background is always system default on init stage.
-            // So we take filters text background from the main ResultSetViewer
-            IResultSetContainer parentContainer = viewer.getContainer().getParentContainer();
-            if (parentContainer != null && parentContainer.getResultSetController() instanceof ResultSetViewer rsv
-                && rsv.getFiltersPanel() != null
-            ) {
-                return rsv.getFiltersPanel().filtersText;
-            }
-            return filtersText;
+            // CSS can run while the companion panels are constructed, before the text control exists.
+            return filtersText == null ? ResultSetFilterPanel.this : filtersText;
         }
 
         protected void paintPanel(PaintEvent e) {
@@ -881,7 +951,7 @@ class ResultSetFilterPanel extends Composite implements IContentProposalProvider
             try {
                 editControl = createObjectPanel(popup);
             } catch (PartInitException e1) {
-                DBWorkbench.getPlatformUI().showError("Object info", "Error opening object info", e1);
+                DBWorkbench.getPlatformUI().showError(ResultSetMessages.error_object_info_title, ResultSetMessages.error_object_info_message, e1);
                 popup.dispose();
                 return;
             }
@@ -1040,7 +1110,37 @@ class ResultSetFilterPanel extends Composite implements IContentProposalProvider
             if (viewer.getFilterManager().isPersistent() && context != null && editControl.getItemCount() > 0) {
                 var manageButton = new Button(composite, SWT.PUSH);
                 manageButton.setLayoutData(new GridData(GridData.HORIZONTAL_ALIGN_END));
-                manageButton.setText("Manage Filters");
+                manageButton.setText(ResultSetMessages.filter_panel_manage_filters);
+                editControl.addKeyListener(KeyListener.keyPressedAdapter(e -> {
+                    if (e.keyCode == SWT.ARROW_DOWN && editControl.getSelectionIndex() == editControl.getItemCount() - 1) {
+                        e.doit = false;
+                        manageButton.setFocus();
+                    }
+                }));
+                editControl.addTraverseListener(e -> {
+                    if (e.detail == SWT.TRAVERSE_TAB_NEXT || e.detail == SWT.TRAVERSE_TAB_PREVIOUS) {
+                        e.doit = false;
+                        manageButton.setFocus();
+                    }
+                });
+                manageButton.addTraverseListener(e -> {
+                    if (e.detail == SWT.TRAVERSE_ARROW_NEXT || e.detail == SWT.TRAVERSE_ARROW_PREVIOUS) {
+                        e.doit = false;
+                    } else if (e.detail == SWT.TRAVERSE_TAB_NEXT || e.detail == SWT.TRAVERSE_TAB_PREVIOUS) {
+                        e.doit = false;
+                        editControl.setSelection(e.detail == SWT.TRAVERSE_TAB_NEXT ? 0 : editControl.getItemCount() - 1);
+                        editControl.showSelection();
+                        editControl.setFocus();
+                    }
+                });
+                manageButton.addKeyListener(KeyListener.keyPressedAdapter(e -> {
+                    if (e.keyCode == SWT.ARROW_DOWN || e.keyCode == SWT.ARROW_UP) {
+                        e.doit = false;
+                        editControl.setSelection(e.keyCode == SWT.ARROW_DOWN ? 0 : editControl.getItemCount() - 1);
+                        editControl.showSelection();
+                        editControl.setFocus();
+                    }
+                }));
                 manageButton.addSelectionListener(SelectionListener.widgetSelectedAdapter(e -> {
                     closeHistoryPopup();
 
@@ -1069,6 +1169,7 @@ class ResultSetFilterPanel extends Composite implements IContentProposalProvider
                 UIUtils.asyncExec(() -> composite.setBackground(editControl.getBackground()));
             }
 
+            UIUtils.applyMainFont(composite);
             Point parentRect = getDisplay().map(filtersText, null, new Point(0, 0));
             Rectangle displayRect = getMonitor().getClientArea();
 
@@ -1116,10 +1217,10 @@ class ResultSetFilterPanel extends Composite implements IContentProposalProvider
             }
 
             popup.setVisible(true);
-            if (compChildren.length > 1) {
-                // Set focus to button
-                compChildren[1].setFocus();
+            if (editControl.getItemCount() > 0) {
+                editControl.setSelection(0);
             }
+            editControl.setFocus();
         }
 
         private void closeHistoryPopup() {
@@ -1143,7 +1244,6 @@ class ResultSetFilterPanel extends Composite implements IContentProposalProvider
                 @Override
                 public void update(@NotNull ViewerCell cell) {
                     cell.setText(((QMQueryFilter) cell.getElement()).text());
-                    cell.setFont(BaseThemeSettings.instance.monospaceFont);
                 }
             });
 
@@ -1164,13 +1264,8 @@ class ResultSetFilterPanel extends Composite implements IContentProposalProvider
             historyViewer.setInput(entries);
 
             historyTable.addKeyListener(KeyListener.keyPressedAdapter(e -> {
-                TableItem item = hoverItem;
-                if (item == null) {
-                    final int selectionIndex = historyTable.getSelectionIndex();
-                    if (selectionIndex != -1) {
-                        item = historyTable.getItem(selectionIndex);
-                    }
-                }
+                final int selectionIndex = historyTable.getSelectionIndex();
+                TableItem item = selectionIndex == -1 ? null : historyTable.getItem(selectionIndex);
                 if (item != null && !item.isDisposed()) {
                     switch (e.keyCode) {
                         case SWT.CR, SWT.SPACE -> {
@@ -1397,12 +1492,7 @@ class ResultSetFilterPanel extends Composite implements IContentProposalProvider
                     ResultSetViewer.HistoryStateItem state = stateHistory.get(i);
                     mi.setText(state.describeState());
                     final int statePosition = i;
-                    mi.addSelectionListener(new SelectionAdapter() {
-                        @Override
-                        public void widgetSelected(SelectionEvent e) {
-                            viewer.navigateHistory(statePosition);
-                        }
-                    });
+                    mi.addSelectionListener(SelectionListener.widgetSelectedAdapter(event -> viewer.navigateHistory(statePosition)));
                 }
                 historyMenu.setLocation(pt.x, pt.y + rect.height);
                 historyMenu.setVisible(true);
@@ -1496,6 +1586,8 @@ class ResultSetFilterPanel extends Composite implements IContentProposalProvider
             if (viewer.getDataContainer() instanceof DBSEntity) {
                 menuManager.add(ActionUtils.makeCommandContribution(
                     viewer.getSite(), IResultSetCommands.CMD_FILTER_SAVE_SETTING));
+                menuManager.add(ActionUtils.makeCommandContribution(
+                    viewer.getSite(), IResultSetCommands.CMD_FILTER_RESET_SETTING));
             }
 
             if (showHistoryItems) {

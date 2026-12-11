@@ -19,9 +19,8 @@ package org.jkiss.dbeaver.tasks.ui.wizard;
 import org.eclipse.jface.dialogs.IDialogConstants;
 import org.eclipse.jface.viewers.IStructuredSelection;
 import org.eclipse.jface.wizard.IWizardPage;
+import org.eclipse.osgi.util.NLS;
 import org.eclipse.swt.SWT;
-import org.eclipse.swt.events.SelectionAdapter;
-import org.eclipse.swt.events.SelectionEvent;
 import org.eclipse.swt.events.SelectionListener;
 import org.eclipse.swt.graphics.Image;
 import org.eclipse.swt.layout.GridData;
@@ -29,6 +28,8 @@ import org.eclipse.swt.layout.GridLayout;
 import org.eclipse.swt.widgets.Button;
 import org.eclipse.swt.widgets.Composite;
 import org.eclipse.swt.widgets.Event;
+import org.eclipse.swt.widgets.ToolBar;
+import org.eclipse.swt.widgets.ToolItem;
 import org.eclipse.ui.*;
 import org.eclipse.ui.views.IViewDescriptor;
 import org.jkiss.code.NotNull;
@@ -74,7 +75,6 @@ public abstract class TaskConfigurationWizard<SETTINGS extends DBTTaskSettings> 
     private boolean promptVariables;
     private DBTTaskContext taskContext;
     @Nullable private DBTTaskFolder currentSelectedTaskFolder;
-    private boolean taskEditorDisabled;
 
     protected TaskConfigurationWizard() {
     }
@@ -183,7 +183,7 @@ public abstract class TaskConfigurationWizard<SETTINGS extends DBTTaskSettings> 
     }
 
     public boolean isTaskSaveEnabled() {
-        return !taskEditorDisabled;
+        return !getContainer().isSelectorMode() && PlatformUI.getWorkbench().getViewRegistry().find(TASKS_VIEW_ID) != null;
     }
 
     public boolean isNewTaskEditor() {
@@ -222,7 +222,8 @@ public abstract class TaskConfigurationWizard<SETTINGS extends DBTTaskSettings> 
     @Override
     public boolean canFinish() {
         if (isCurrentTaskSaved()) {
-            return true;
+            TaskConfigurationWizardPageTask taskPage = getContainer().getTaskPage();
+            return taskPage == null || taskPage.isPageComplete();
         }
         for (IWizardPage page : getPages()) {
             if (isPageNeedsCompletion(page) && isPageValid(page) && !page.isPageComplete()) {
@@ -272,7 +273,7 @@ public abstract class TaskConfigurationWizard<SETTINGS extends DBTTaskSettings> 
                 task.getProject().getTaskManager().scheduleTask(task, executor);
             }
         } catch (DBException e) {
-            DBWorkbench.getPlatformUI().showError("Task run error", e.getMessage(), e);
+            DBWorkbench.getPlatformUI().showError(TaskUIMessages.task_run_error_title, e.getMessage(), e);
             return false;
         }
         return true;
@@ -283,6 +284,10 @@ public abstract class TaskConfigurationWizard<SETTINGS extends DBTTaskSettings> 
     }
 
     boolean saveTask() {
+        TaskConfigurationWizardPageTask taskPage = getContainer().getTaskPage();
+        if (taskPage != null && !taskPage.isPageComplete()) {
+            return false;
+        }
         IWizardPage currentPage = getContainer().getCurrentPage();
         // Save current page settings
         if (currentPage instanceof IWizardPageActive) {
@@ -295,7 +300,8 @@ public abstract class TaskConfigurationWizard<SETTINGS extends DBTTaskSettings> 
             // Create new task
             DBTTaskType taskType = getTaskType();
             if (taskType == null) {
-                DBWorkbench.getPlatformUI().showError("No task type", "Can't find task type " + getTaskTypeId());
+                DBWorkbench.getPlatformUI().showError(
+                    TaskUIMessages.task_type_missing_title, NLS.bind(TaskUIMessages.task_type_missing_message, getTaskTypeId()));
                 return false;
             }
             EditTaskConfigurationDialog dialog = new EditTaskConfigurationDialog(
@@ -310,7 +316,6 @@ public abstract class TaskConfigurationWizard<SETTINGS extends DBTTaskSettings> 
                 return false;
             }
         } else {
-            TaskConfigurationWizardPageTask taskPage = getContainer().getTaskPage();
             if (taskPage != null) {
                 taskPage.saveSettings();
             }
@@ -338,86 +343,84 @@ public abstract class TaskConfigurationWizard<SETTINGS extends DBTTaskSettings> 
 
             theTask.getProject().getTaskManager().updateTaskConfiguration(theTask);
         } catch (DBException e) {
-            DBWorkbench.getPlatformUI().showError("Task save error", "Error saving task configuration", e);
+            DBWorkbench.getPlatformUI().showError(TaskUIMessages.task_save_error_title, TaskUIMessages.task_save_error_message, e);
             return false;
         }
         return true;
     }
 
-    public void createTaskActions(Composite parent, int hSpan) {
+    public void createTaskActions(@NotNull Composite parent) {
         if (!DBWorkbench.getPlatform().getWorkspace().hasRealmPermission(RMConstants.PERMISSION_DATABASE_DEVELOPER)) {
             return;
         }
 
-        IViewDescriptor tasksViewDescriptor = PlatformUI.getWorkbench().getViewRegistry().find(TASKS_VIEW_ID);
-        if (tasksViewDescriptor == null || getContainer().isSelectorMode()) {
-            // Do not create save buttons
-            UIUtils.createEmptyLabel(parent, hSpan, 1);
-            taskEditorDisabled = true;
-        } else {
-            Composite panel = new Composite(parent, SWT.NONE);
-            panel.setBackground(parent.getBackground());
-            if (parent.getLayout() instanceof GridLayout) {
-                GridData gd = new GridData(GridData.FILL_HORIZONTAL);
-                gd.horizontalSpan = hSpan;
-                panel.setLayoutData(gd);
-            }
-            boolean supportsVariables = false;//getTaskType().supportsVariables();
-            GridLayout layout = new GridLayout(1, false);
-            panel.setLayout(layout);
+        ((GridLayout) parent.getLayout()).numColumns++;
+        ToolBar toolBar = new ToolBar(parent, SWT.FLAT | SWT.HORIZONTAL);
+        toolBar.setLayoutData(new GridData(GridData.HORIZONTAL_ALIGN_END));
+        createTaskViewButton(toolBar);
+        createVariablesButton(toolBar);
+        createActionButtons(toolBar);
+    }
 
-            if (supportsVariables) {
-                layout.numColumns++;
-                UIUtils.createPushButton(panel,  null, null, UIIcon.SQL_VARIABLE, new SelectionAdapter() {
-                    @Override
-                    public void widgetSelected(SelectionEvent e) {
-                        configureVariables();
-                    }
-                });
-            }
+    private static void createTaskViewButton(@NotNull ToolBar parent) {
+        IViewDescriptor descriptor = PlatformUI.getWorkbench().getViewRegistry().find(TASKS_VIEW_ID);
+        if (descriptor == null) {
+            return;
+        }
 
-            layout.numColumns++;
-            Button taskViewButton = UIUtils.createPushButton(
-                panel,
-                null,
-                TaskUIMessages.task_config_wizard_link_open_tasks_view,
-                null,
-                SelectionListener.widgetSelectedAdapter(e -> {
-                    try {
-                        UIUtils.getActiveWorkbenchWindow().getActivePage().showView(tasksViewDescriptor.getId());
-                    } catch (PartInitException e1) {
-                        DBWorkbench.getPlatformUI().showError("Show view", "Error opening database tasks view", e1);
-                    }
-                })
-            );
-            Image viewImage = tasksViewDescriptor.getImageDescriptor().createImage();
-            taskViewButton.setImage(viewImage);
-            taskViewButton.addDisposeListener(e -> viewImage.dispose());
-            taskViewButton.setLayoutData(new GridData(GridData.HORIZONTAL_ALIGN_END));
-
-            if (actionsConfigurator == null) {
-                IObjectPropertyConfigurator<?, ?> configurator = null;
-
-                UIPropertyConfiguratorDescriptor descriptor = UIPropertyConfiguratorRegistry.getInstance()
-                    .getDescriptor(TaskConfigurationWIzardActionConfigurator.class.getName());
-                if (descriptor != null) {
-                    try {
-                        configurator = descriptor.createConfigurator();
-                    } catch (DBException e) {
-                        log.debug("Error creating actions configurator", e);
-                    }
+        Image viewImage = descriptor.getImageDescriptor().createImage();
+        ToolItem taskViewButton = UIUtils.createToolItem(
+            parent,
+            TaskUIMessages.task_config_wizard_link_open_tasks_view,
+            viewImage,
+            SelectionListener.widgetSelectedAdapter(e -> {
+                try {
+                    UIUtils.getActiveWorkbenchWindow().getActivePage().showView(descriptor.getId());
+                } catch (PartInitException e1) {
+                    DBWorkbench.getPlatformUI().showError(
+                        TaskUIMessages.task_open_view_error_title, TaskUIMessages.task_open_view_error_message, e1);
                 }
+            })
+        );
+        taskViewButton.addDisposeListener(e -> viewImage.dispose());
+    }
 
-                if (configurator instanceof TaskConfigurationWIzardActionConfigurator<?> configurator1) {
-                    @SuppressWarnings("unchecked")
-                    var actionsConfigurator = (TaskConfigurationWIzardActionConfigurator<SETTINGS>) configurator1;
-                    this.actionsConfigurator = actionsConfigurator;
+    private void createVariablesButton(@NotNull ToolBar parent) {
+        if (true) {
+            // Disabled, for some reason. See blame to figure out why
+            return;
+        }
+        UIUtils.createToolItem(
+            parent,
+            null,
+            UIIcon.SQL_VARIABLE,
+            SelectionListener.widgetSelectedAdapter(e -> configureVariables())
+        );
+    }
+
+    private void createActionButtons(@NotNull ToolBar parent) {
+        if (actionsConfigurator == null) {
+            IObjectPropertyConfigurator<?, ?> configurator = null;
+
+            UIPropertyConfiguratorDescriptor descriptor = UIPropertyConfiguratorRegistry.getInstance()
+                .getDescriptor(TaskConfigurationWIzardActionConfigurator.class.getName());
+            if (descriptor != null) {
+                try {
+                    configurator = descriptor.createConfigurator();
+                } catch (DBException e) {
+                    log.debug("Error creating actions configurator", e);
                 }
             }
 
-            if (actionsConfigurator != null) {
-                actionsConfigurator.createControl(panel, this, this::updateTaskButtons);
+            if (configurator instanceof TaskConfigurationWIzardActionConfigurator<?> configurator1) {
+                @SuppressWarnings("unchecked")
+                var actionsConfigurator = (TaskConfigurationWIzardActionConfigurator<SETTINGS>) configurator1;
+                this.actionsConfigurator = actionsConfigurator;
             }
+        }
+
+        if (actionsConfigurator != null) {
+            actionsConfigurator.createControl(parent, this, this::updateTaskButtons);
         }
     }
 
@@ -439,12 +442,8 @@ public abstract class TaskConfigurationWizard<SETTINGS extends DBTTaskSettings> 
             currentTask != null && CommonUtils.toBoolean(currentTask.getProperties().get(DBTaskUtils.TASK_PROMPT_VARIABLES)),
             1
         );
-        promptTaskVariablesCheckbox.addSelectionListener(new SelectionAdapter() {
-            @Override
-            public void widgetSelected(SelectionEvent e) {
-                promptVariables = promptTaskVariablesCheckbox.getSelection();
-            }
-        });
+        promptTaskVariablesCheckbox.addSelectionListener(SelectionListener.widgetSelectedAdapter(e ->
+            promptVariables = promptTaskVariablesCheckbox.getSelection()));
         promptTaskVariablesCheckbox.notifyListeners(SWT.Selection, new Event());
     }
 

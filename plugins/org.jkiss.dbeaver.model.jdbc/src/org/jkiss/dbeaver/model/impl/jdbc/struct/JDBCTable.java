@@ -26,6 +26,7 @@ import org.jkiss.dbeaver.model.data.order.OrderingPolicy;
 import org.jkiss.dbeaver.model.data.order.OrderingStrategy;
 import org.jkiss.dbeaver.model.data.order.OrderingUtils;
 import org.jkiss.dbeaver.model.exec.*;
+import org.jkiss.dbeaver.model.exec.jdbc.JDBCResultSetMetaDataSnapshot;
 import org.jkiss.dbeaver.model.exec.jdbc.JDBCSession;
 import org.jkiss.dbeaver.model.exec.jdbc.JDBCStatement;
 import org.jkiss.dbeaver.model.impl.DBObjectNameCaseTransformer;
@@ -33,8 +34,10 @@ import org.jkiss.dbeaver.model.impl.data.ExecuteBatchImpl;
 import org.jkiss.dbeaver.model.impl.data.ExecuteBatchWithMultipleInsert;
 import org.jkiss.dbeaver.model.impl.data.ExecuteInsertBatchImpl;
 import org.jkiss.dbeaver.model.impl.jdbc.JDBCSQLDialect;
+import org.jkiss.dbeaver.model.impl.jdbc.JDBCUtils;
 import org.jkiss.dbeaver.model.impl.jdbc.cache.JDBCStructCache;
 import org.jkiss.dbeaver.model.impl.jdbc.data.handlers.JDBCStringValueHandler;
+import org.jkiss.dbeaver.model.impl.jdbc.internal.JDBCModelMessages;
 import org.jkiss.dbeaver.model.impl.struct.AbstractTable;
 import org.jkiss.dbeaver.model.messages.ModelMessages;
 import org.jkiss.dbeaver.model.meta.Property;
@@ -42,6 +45,7 @@ import org.jkiss.dbeaver.model.preferences.DBPPreferenceStore;
 import org.jkiss.dbeaver.model.runtime.DBRProgressMonitor;
 import org.jkiss.dbeaver.model.sql.SQLDialect;
 import org.jkiss.dbeaver.model.sql.SQLExpressionFormatter;
+import org.jkiss.dbeaver.model.sql.SQLQuery;
 import org.jkiss.dbeaver.model.sql.SQLQueryGeneratorUpdate;
 import org.jkiss.dbeaver.model.sql.SQLUtils;
 import org.jkiss.dbeaver.model.struct.*;
@@ -66,23 +70,35 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
 
     private static final String DEFAULT_TABLE_ALIAS = "x";
 
+    private record CachedMetadataEntry(
+        @NotNull JDBCSession session,
+        @NotNull JDBCTable<?, ?> table,
+        @NotNull String sourceQuery,
+        @NotNull JDBCResultSetMetaDataSnapshot snapshot
+    ) {
+        public boolean matches(
+            @NotNull JDBCSession jdbcSession,
+            @NotNull JDBCTable<?, ?> table,
+            @NotNull String sqlQuery
+        ) {
+            return this.session == jdbcSession && this.table == table && Objects.equals(this.sourceQuery, sqlQuery);
+        }
+    }
+
     private boolean persisted;
 
-    protected JDBCTable(CONTAINER container, boolean persisted)
-    {
+    protected JDBCTable(@NotNull CONTAINER container, boolean persisted) {
         super(container);
         this.persisted = persisted;
     }
 
     // Copy constructor
-    protected JDBCTable(CONTAINER container, DBSEntity source, boolean persisted)
-    {
+    protected JDBCTable(@NotNull CONTAINER container, @NotNull DBSEntity source, boolean persisted) {
         super(container, source);
         this.persisted = persisted;
     }
 
-    protected JDBCTable(CONTAINER container, @Nullable String tableName, boolean persisted)
-    {
+    protected JDBCTable(@NotNull CONTAINER container, @Nullable String tableName, boolean persisted) {
         super(container, tableName);
         this.persisted = persisted;
     }
@@ -111,8 +127,7 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
 
     @NotNull
     @Override
-    public String[] getSupportedFeatures()
-    {
+    public String[] getSupportedFeatures() {
         if (isTruncateSupported()) {
             return new String[] {FEATURE_DATA_COUNT, FEATURE_DATA_FILTER, FEATURE_DATA_SEARCH, FEATURE_DATA_INSERT, FEATURE_DATA_UPDATE, FEATURE_DATA_DELETE, FEATURE_DATA_TRUNCATE};
         } else {
@@ -135,8 +150,8 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
         long flags,
         int fetchSize
     ) throws DBException {
-        DBCStatistics statistics = new DBCStatistics();
-        boolean hasLimits = firstRow >= 0 && maxRows > 0;
+        final DBCStatistics statistics = new DBCStatistics();
+        final boolean hasLimits = firstRow >= 0 && maxRows > 0;
 
         DBPDataSource dataSource = session.getDataSource();
         DBRProgressMonitor monitor = session.getProgressMonitor();
@@ -200,18 +215,49 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
 
         monitor.subTask(ModelMessages.model_jdbc_fetch_table_data);
 
+        String paginatedQuery = null;
+        if (firstRow >= 0 && maxRows > 0 && source instanceof DBPContextWithAttributes attributes &&
+            Boolean.TRUE.equals(attributes.getContextAttribute(CONTEXT_READ_ATTEMPT_LIMIT_TRANSFORMER))) {
+            paginatedQuery = attemptSQLPagination(dataSource, sqlQuery, firstRow, maxRows);
+        }
+        boolean sqlLimited = paginatedQuery != null;
+
         try (DBCStatement dbStat = DBUtils.makeStatement(
             source,
             session,
             DBCStatementType.SCRIPT,
-            sqlQuery,
-            firstRow,
-            maxRows))
-        {
+            sqlLimited ? paginatedQuery : sqlQuery,
+            sqlLimited ? -1 : firstRow,
+            sqlLimited ? -1 : maxRows
+        )) {
             if (monitor.isCanceled()) {
                 return statistics;
             }
-            if (dbStat instanceof JDBCStatement && (fetchSize > 0 || maxRows > 0)) {
+            if (dbStat instanceof JDBCStatement jdbcStatement && session instanceof JDBCSession jdbcSession &&
+                source instanceof DBPContextWithAttributes attributes && dbStat.getQueryString() != null) {
+                Object cacheEntry = attributes.getContextAttribute(CONTEXT_READ_PREPARED_COLUMN_METADATA);
+                // The source explicitly opted in. Only the first matching read describes the
+                // query; each segment still binds and validates its own result-set metadata.
+                if (cacheEntry instanceof JDBCTable.CachedMetadataEntry entry) {
+                    if (entry.matches(jdbcSession, this, sqlQuery)) {
+                        jdbcStatement.setResultSetMetaDataSnapshot(entry.snapshot);
+                    } else {
+                        cacheEntry = Boolean.TRUE;
+                    }
+                }
+                if (Boolean.TRUE.equals(cacheEntry)) {
+                    JDBCResultSetMetaDataSnapshot snapshot = JDBCResultSetMetaDataSnapshot.prepare(jdbcSession, dbStat.getQueryString());
+                    attributes.setContextAttribute(
+                        CONTEXT_READ_PREPARED_COLUMN_METADATA, new CachedMetadataEntry(jdbcSession, this, sqlQuery, snapshot)
+                    );
+                    jdbcStatement.setResultSetMetaDataSnapshot(snapshot);
+                }
+            }
+            if (sqlLimited && dbStat instanceof JDBCStatement) {
+                // Fetch the entire SQL-limited page without a second JDBC batch limit.
+                // Override driver defaults and earlier transformers; SQL pagination still bounds the result.
+                dbStat.setResultsFetchSize(0);
+            } else if (dbStat instanceof JDBCStatement && (fetchSize > 0 || maxRows > 0)) {
                 DBExecUtils.setStatementFetchSize(dbStat, firstRow, maxRows, fetchSize);
             }
 
@@ -239,6 +285,35 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
             }
             return statistics;
         }
+    }
+
+    @Nullable
+    private static String attemptSQLPagination(
+        @NotNull DBPDataSource dataSource,
+        @NotNull String queryText,
+        long offset,
+        long pageSize
+    ) {
+        try {
+            DBCQueryTransformProvider provider = DBUtils.getAdapter(DBCQueryTransformProvider.class, dataSource);
+            if (provider != null) {
+                DBCQueryTransformer transformer = provider.createQueryTransformer(DBCQueryTransformType.RESULT_SET_LIMIT);
+                if (transformer != null) {
+                    SQLQuery query = new SQLQuery(dataSource, queryText);
+                    if (!(transformer instanceof DBCQueryTransformerExt ext) || ext.isApplicableTo(query)) {
+                        transformer.setParameters(offset, pageSize);
+                        String limitedQuery = transformer.transformQueryString(query);
+                        if (limitedQuery != null && !limitedQuery.equals(queryText)) {
+                            return limitedQuery;
+                        }
+                    }
+                }
+            }
+            log.error("Cannot apply SQL limit transformer to paginated table read; using JDBC limits");
+        } catch (Exception e) {
+            log.error("Cannot apply SQL limit transformer to paginated table read; using JDBC limits", e);
+        }
+        return null;
     }
 
     @NotNull
@@ -296,8 +371,12 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
     // Count
 
     @Override
-    public long countData(@NotNull DBCExecutionSource source, @NotNull DBCSession session, @Nullable DBDDataFilter dataFilter, long flags) throws DBException
-    {
+    public long countData(
+        @NotNull DBCExecutionSource source,
+        @NotNull DBCSession session,
+        @Nullable DBDDataFilter dataFilter,
+        long flags
+    ) throws DBException {
         DBRProgressMonitor monitor = session.getProgressMonitor();
         String asteriskString = getDataSource().getSQLDialect().getDefaultGroupAttribute();
         if (asteriskString == null) {
@@ -312,7 +391,7 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
         } catch (DBException e) {
             throw new DBCException("Can't generate query conditions", e, session.getExecutionContext());
         }
-        monitor.subTask(ModelMessages.model_jdbc_fetch_table_row_count);
+        monitor.subTask(JDBCModelMessages.model_jdbc_fetch_table_row_count);
         try (DBCStatement dbStat = session.prepareStatement(
             DBCStatementType.QUERY,
             query.toString(),
@@ -326,21 +405,19 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
             if (dbResult == null) {
                 return 0;
             }
-            try {
+            try (dbResult) {
                 if (dbResult.nextRow()) {
                     Object result = dbResult.getAttributeValue(0);
                     if (result == null) {
                         return 0;
-                    } else if (result instanceof Number) {
-                        return ((Number) result).longValue();
+                    } else if (result instanceof Number nValue) {
+                        return nValue.longValue();
                     } else {
-                        return Long.parseLong(result.toString());
+                        return CommonUtils.toLong(result.toString());
                     }
                 } else {
                     return 0;
                 }
-            } finally {
-                dbResult.close();
             }
         }
     }
@@ -355,9 +432,13 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
      */
     @NotNull
     @Override
-    public ExecuteBatch insertData(@NotNull DBCSession session, @NotNull final DBSAttributeBase[] attributes, @Nullable DBDDataReceiver keysReceiver, @NotNull final DBCExecutionSource source, @NotNull Map<String, Object> options)
-    throws DBCException
-    {
+    public ExecuteBatch insertData(
+        @NotNull DBCSession session,
+        @NotNull final DBSAttributeBase[] attributes,
+        @Nullable DBDDataReceiver keysReceiver,
+        @NotNull final DBCExecutionSource source,
+        @NotNull Map<String, Object> options
+    ) throws DBCException {
         readRequiredMeta(session.getProgressMonitor());
 
         boolean multiRowInsertSupported = getDataSource().getSQLDialect().getDefaultMultiValueInsertMode() == SQLDialect.MultiValueInsertMode.GROUP_ROWS;
@@ -365,7 +446,18 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
             return new ExecuteBatchWithMultipleInsert(attributes, keysReceiver, true, session, source, JDBCTable.this);
         }
 
-        return new ExecuteInsertBatchImpl(attributes, keysReceiver, true, session, source, JDBCTable.this, useUpsert(session));
+        return createInsertBatch(attributes, keysReceiver, session, source, useUpsert(session));
+    }
+
+    @NotNull
+    protected ExecuteInsertBatchImpl createInsertBatch(
+        @NotNull DBSAttributeBase[] attributes,
+        @Nullable DBDDataReceiver keysReceiver,
+        @NotNull DBCSession session,
+        @NotNull DBCExecutionSource source,
+        boolean useUpsert
+    ) {
+        return new ExecuteInsertBatchImpl(attributes, keysReceiver, true, session, source, this, useUpsert);
     }
 
     ////////////////////////////////////////////////////////////////////
@@ -377,9 +469,9 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
         @NotNull DBCSession session,
         @NotNull final DBSAttributeBase[] updateAttributes,
         @NotNull final DBSAttributeBase[] keyAttributes,
-        @Nullable DBDDataReceiver keysReceiver, @NotNull final DBCExecutionSource source)
-    throws DBCException
-    {
+        @Nullable DBDDataReceiver keysReceiver,
+        @NotNull final DBCExecutionSource source
+    ) throws DBCException {
         if (useUpsert(session)) {
             return insertData(
                 session,
@@ -390,76 +482,127 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
         }
         readRequiredMeta(session.getProgressMonitor());
 
-        DBSAttributeBase[] attributes = ArrayUtils.concatArrays(updateAttributes, keyAttributes);
+        return createUpdateBatch(updateAttributes, keyAttributes, keysReceiver, source);
+    }
 
-        return new ExecuteBatchImpl(attributes, keysReceiver, false) {
-            @NotNull
-            @Override
-            protected DBCStatement prepareStatement(@NotNull DBCSession session, DBDValueHandler[] handlers, Object[] attributeValues, Map<String, Object> options) throws DBCException {
-                String tableAlias = null;
-                SQLDialect dialect = session.getDataSource().getSQLDialect();
-                if (dialect.supportsAliasInUpdate()) {
-                    tableAlias = DEFAULT_TABLE_ALIAS;
+    @NotNull
+    protected ExecuteUpdateBatchImpl createUpdateBatch(
+        @NotNull DBSAttributeBase[] updateAttributes,
+        @NotNull DBSAttributeBase[] keyAttributes,
+        @Nullable DBDDataReceiver keysReceiver,
+        @NotNull DBCExecutionSource source
+    ) {
+        return new ExecuteUpdateBatchImpl(updateAttributes, keyAttributes, keysReceiver, source);
+    }
+
+    protected class ExecuteUpdateBatchImpl extends ExecuteBatchImpl {
+        protected final DBSAttributeBase[] updateAttributes;
+        protected final DBSAttributeBase[] keyAttributes;
+        private final DBCExecutionSource source;
+
+        protected ExecuteUpdateBatchImpl(
+            @NotNull DBSAttributeBase[] updateAttributes,
+            @NotNull DBSAttributeBase[] keyAttributes,
+            @Nullable DBDDataReceiver keysReceiver,
+            @NotNull DBCExecutionSource source
+        ) {
+            super(ArrayUtils.concatArrays(updateAttributes, keyAttributes), keysReceiver, false);
+            this.updateAttributes = updateAttributes;
+            this.keyAttributes = keyAttributes;
+            this.source = source;
+        }
+
+        @NotNull
+        @Override
+        protected DBCStatement prepareStatement(
+            @NotNull DBCSession session,
+            @NotNull DBDValueHandler[] handlers,
+            @NotNull Object[] attributeValues,
+            @NotNull Map<String, Object> options
+        ) throws DBCException {
+            String tableAlias = null;
+            SQLDialect dialect = session.getDataSource().getSQLDialect();
+            if (dialect.supportsAliasInUpdate()) {
+                tableAlias = DEFAULT_TABLE_ALIAS;
+            }
+            // Make query
+            StringBuilder query = new StringBuilder();
+            String tableName = DBUtils.getEntityScriptName(JDBCTable.this, options);
+            query.append(generateTableUpdateBegin(tableName));
+            if (tableAlias != null) {
+                query.append(' ').append(tableAlias);
+            }
+            String updateSet = generateTableUpdateSet();
+            if (!CommonUtils.isEmpty(updateSet)) {
+                query.append("\n\t").append(updateSet); //$NON-NLS-1$ //$NON-NLS-2$
+            }
+
+            boolean hasKey = false;
+            for (int i = 0; i < updateAttributes.length; i++) {
+                if (hasKey) {
+                    query.append(","); //$NON-NLS-1$
                 }
-                // Make query
-                StringBuilder query = new StringBuilder();
-                String tableName = DBUtils.getEntityScriptName(JDBCTable.this, options);
-                query.append(generateTableUpdateBegin(tableName));
+                hasKey = true;
                 if (tableAlias != null) {
-                    query.append(' ').append(tableAlias);
+                    query.append(tableAlias).append(dialect.getStructSeparator());
                 }
-                String updateSet = generateTableUpdateSet();
-                if (!CommonUtils.isEmpty(updateSet)) {
-                    query.append("\n\t").append(updateSet); //$NON-NLS-1$ //$NON-NLS-2$
+                DBSAttributeBase attribute = updateAttributes[i];
+                query.append(DBStructUtils.getAttributeName(attribute, DBPAttributeReferencePurpose.UPDATE_TARGET))
+                    .append("="); //$NON-NLS-1$
+                DBDValueHandler valueHandler = handlers[i];
+                if (valueHandler instanceof DBDValueBinder) {
+                    query.append(((DBDValueBinder) valueHandler).makeQueryBind(attribute, attributeValues[i]));
+                } else {
+                    query.append("?"); //$NON-NLS-1$
                 }
-
-                boolean hasKey = false;
-                for (int i = 0; i < updateAttributes.length; i++) {
-                    DBSAttributeBase attribute = updateAttributes[i];
-                    if (hasKey) query.append(","); //$NON-NLS-1$
+            }
+            if (keyAttributes.length > 0) {
+                query.append("\n\tWHERE "); //$NON-NLS-1$
+                hasKey = false;
+                for (int i = 0; i < keyAttributes.length; i++) {
+                    DBSAttributeBase attribute = keyAttributes[i];
+                    if (hasKey) {
+                        query.append(" AND "); //$NON-NLS-1$
+                    }
                     hasKey = true;
-                    if (tableAlias != null) {
-                        query.append(tableAlias).append(dialect.getStructSeparator());
-                    }
-                    query.append(DBStructUtils.getAttributeName(attribute, DBPAttributeReferencePurpose.UPDATE_TARGET)).append("="); //$NON-NLS-1$
-                    DBDValueHandler valueHandler = handlers[i];
-                    if (valueHandler instanceof DBDValueBinder) {
-                        query.append(((DBDValueBinder) valueHandler).makeQueryBind(attribute, attributeValues[i]));
-                    } else {
-                        query.append("?"); //$NON-NLS-1$
-                    }
-                }
-                if (keyAttributes.length > 0) {
-                    query.append("\n\tWHERE "); //$NON-NLS-1$
-                    hasKey = false;
-                    for (int i = 0; i < keyAttributes.length; i++) {
-                        DBSAttributeBase attribute = keyAttributes[i];
-                        if (hasKey) query.append(" AND "); //$NON-NLS-1$
-                        hasKey = true;
-                        appendAttributeCriteria(tableAlias, dialect, query, attribute, attributeValues[updateAttributes.length + i]);
-                    }
-                }
-
-                // Execute
-                DBCStatement dbStat = session.prepareStatement(DBCStatementType.QUERY, query.toString(), false, false, keysReceiver != null);
-
-                dbStat.setStatementSource(source);
-                return dbStat;
-            }
-
-            @Override
-            protected void bindStatement(@NotNull DBDValueHandler[] handlers, @NotNull DBCStatement statement, Object[] attributeValues) throws DBCException {
-                int paramIndex = 0;
-                for (int k = 0; k < handlers.length; k++) {
-                    DBSAttributeBase attribute = attributes[k];
-                    if (k >= updateAttributes.length && DBUtils.isNullValue(attributeValues[k])) {
-                        // Skip NULL criteria binding
-                        continue;
-                    }
-                    handlers[k].bindValueObject(statement.getSession(), statement, attribute, paramIndex++, attributeValues[k]);
+                    appendAttributeCriteria(tableAlias, dialect, query, attribute, attributeValues[updateAttributes.length + i]);
                 }
             }
-        };
+
+            // Execute
+            DBCStatement dbStat = session.prepareStatement(DBCStatementType.QUERY, query.toString(), false, false, keysReceiver != null);
+
+            dbStat.setStatementSource(source);
+            return dbStat;
+        }
+
+        protected boolean shouldBindAttribute(int index, @NotNull Object[] attributeValues) {
+            return index < updateAttributes.length || !DBUtils.isNullValue(attributeValues[index]);
+        }
+
+        @Override
+        protected int getNextUsedParamIndex(@NotNull Object[] attributeValues, int paramIndex) {
+            do {
+                paramIndex++;
+            } while (paramIndex < attributeValues.length && !shouldBindAttribute(paramIndex, attributeValues));
+            return paramIndex;
+        }
+
+        @Override
+        protected void bindStatement(
+            @NotNull DBDValueHandler[] handlers,
+            @NotNull DBCStatement statement,
+            @NotNull Object[] attributeValues
+        ) throws DBCException {
+            int paramIndex = 0;
+            for (int k = 0; k < handlers.length; k++) {
+                DBSAttributeBase attribute = attributes[k];
+                if (!shouldBindAttribute(k, attributeValues)) {
+                    continue;
+                }
+                handlers[k].bindValueObject(statement.getSession(), statement, attribute, paramIndex++, attributeValues[k]);
+            }
+        }
     }
 
     ////////////////////////////////////////////////////////////////////
@@ -469,8 +612,8 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
     @Override
     public ExecuteBatch deleteData(
         @NotNull DBCSession session,
-        @NotNull final DBSAttributeBase[] keyAttributes,
-        @NotNull final DBCExecutionSource source
+        @NotNull DBSAttributeBase[] keyAttributes,
+        @NotNull DBCExecutionSource source
     ) throws DBCException {
 
         readRequiredMeta(session.getProgressMonitor());
@@ -541,8 +684,8 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
      * @param monitor               execution context
      * @param keyColumn             enumeration column.
      * @param keyPattern            pattern for enumeration values. If null or empty then returns full enumration set
-     * @param searchText
-     * @param preceedingKeys        other constrain key values. May be null.
+     * @param searchText            search substring
+     * @param precedingKeys        other constrain key values. May be null.
      * @param caseInsensitiveSearch use case-insensitive search for {@code keyPattern}
      * @param sortAsc               sort ascending/descending
      * @param sortByValue           sort results by eky value. If false then sort by description
@@ -556,7 +699,7 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
         @NotNull DBSEntityAttribute keyColumn,
         @Nullable Object keyPattern,
         @Nullable String searchText,
-        @Nullable List<DBDAttributeValue> preceedingKeys,
+        @Nullable List<DBDAttributeValue> precedingKeys,
         boolean caseInsensitiveSearch,
         boolean sortAsc,
         boolean sortByValue,
@@ -568,7 +711,7 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
             keyColumn,
             keyPattern,
             searchText,
-            preceedingKeys,
+            precedingKeys,
             sortByValue,
             sortAsc,
             caseInsensitiveSearch,
@@ -586,13 +729,13 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
         @Nullable List<DBDAttributeValue[]> preceedingKeys,
         boolean sortByValue,
         boolean sortAsc,
-        boolean omitNonDescriptive) throws DBException
-    {
+        boolean omitNonDescriptive
+    ) throws DBException {
         if (keyColumns.isEmpty()) {
             throw new DBException("Empty key columns");
         }
-        String descColumns = DBVUtils.getDictionaryDescriptionColumns(monitor, keyColumns.get(0));
-        if (omitNonDescriptive && (descColumns == null || descColumns.equals(DBUtils.getQuotedIdentifier(keyColumns.get(0))))) {
+        String descColumns = DBVUtils.getDictionaryDescriptionColumns(monitor, keyColumns.getFirst());
+        if (omitNonDescriptive && (descColumns == null || descColumns.equals(DBUtils.getQuotedIdentifier(keyColumns.getFirst())))) {
             return Collections.emptyList();
         }
 
@@ -625,7 +768,7 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
         if (hasCond) query.append(" AND ");
         if (keyColumns.size() == 1) {
             // For single column key use IN
-            query.append(DBUtils.getQuotedIdentifier(keyColumns.get(0))).append(" IN (");
+            query.append(DBUtils.getQuotedIdentifier(keyColumns.getFirst())).append(" IN (");
             for (int i = 0; i < keyValues.size(); i++) {
                 if (i > 0) query.append(",");
                 query.append("?");
@@ -687,7 +830,7 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
                 }
                 dbStat.setLimit(0, keyValues.size());
                 if (dbStat.executeStatement()) {
-                    try (DBCResultSet dbResult = dbStat.openResultSet()) {
+                    try (DBCResultSet dbResult = JDBCUtils.requireResultSet(dbStat.openResultSet())) {
                         return DBVUtils.readDictionaryRows(session, keyColumns, keyValueHandler, dbResult, true, false);
                     }
                 } else {
@@ -702,14 +845,13 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
         @NotNull DBSEntityAttribute keyColumn,
         @Nullable Object keyValue,
         @Nullable String searchText,
-        @Nullable List<DBDAttributeValue> preceedingKeys,
+        @Nullable List<DBDAttributeValue> precedingKeys,
         boolean sortByValue,
         boolean sortAsc,
         boolean caseInsensitiveSearch,
         int maxResults,
-        int offset)
-    throws DBException
-    {
+        int offset
+    ) throws DBException {
         if (keyColumn.getParentObject() != this) {
             throw new IllegalArgumentException("Bad key column argument");
         }
@@ -732,20 +874,20 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
                         gapSize = Math.max(Math.round((float) maxResults / 2), 1) - offset;
                     }
                     boolean allowNegative = ((Number) keyValue).longValue() < 0;
-                    if (keyValue instanceof Integer) {
-                        int intValue = (Integer) keyValue;
+                    if (keyValue instanceof Integer iValue) {
+                        int intValue = iValue;
                         keyValue = allowNegative || intValue > gapSize ? intValue - gapSize : 0;
-                    } else if (keyValue instanceof Short) {
-                        int shortValue = (Short) keyValue;
-                        keyValue = allowNegative || shortValue > gapSize ? shortValue - gapSize : (short)0;
-                    } else if (keyValue instanceof Long) {
-                        long longValue = (Long) keyValue;
-                        keyValue = allowNegative || longValue > gapSize ? longValue - gapSize : (long)0;
-                    } else if (keyValue instanceof Float) {
-                        float floatValue = (Float) keyValue;
+                    } else if (keyValue instanceof Short sValue) {
+                        int shortValue = sValue;
+                        keyValue = allowNegative || shortValue > gapSize ? shortValue - gapSize : 0;
+                    } else if (keyValue instanceof Long lValue) {
+                        long longValue = lValue;
+                        keyValue = allowNegative || longValue > gapSize ? longValue - gapSize : 0L;
+                    } else if (keyValue instanceof Float fValue) {
+                        float floatValue = fValue;
                         keyValue = allowNegative || floatValue > gapSize ? floatValue - gapSize : 0.0f;
-                    } else if (keyValue instanceof Double) {
-                        double doubleValue = (Double) keyValue;
+                    } else if (keyValue instanceof Double dValue) {
+                        double doubleValue = dValue;
                         keyValue = allowNegative || doubleValue > gapSize ? doubleValue - gapSize : 0.0;
                     } else if (keyValue instanceof BigInteger biValue) {
                         keyValue = allowNegative || biValue.longValue() > gapSize ? biValue.subtract(BigInteger.valueOf(gapSize)) : new BigInteger("0");
@@ -754,8 +896,8 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
                     } else {
                         searchInKeys = false;
                     }
-                } else if (keyValue instanceof String) {
-                    if (((String) keyValue).isEmpty() || !Character.isDigit(((String)keyValue).charAt(0)) ) {
+                } else if (keyValue instanceof String sValue) {
+                    if (sValue.isEmpty() || !Character.isDigit(sValue.charAt(0)) ) {
                         searchInKeys = false;
                     }
                     // Ignore it
@@ -797,15 +939,15 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
             }
         }
 
-        if (!CommonUtils.isEmpty(preceedingKeys) || keyValue != null || searchInDesc) {
+        if (!CommonUtils.isEmpty(precedingKeys) || keyValue != null || searchInDesc) {
             query.append(" WHERE ");
         }
         boolean hasCond = false;
-        // Preceeding keys
-        if (preceedingKeys != null && !preceedingKeys.isEmpty()) {
-            for (int i = 0; i < preceedingKeys.size(); i++) {
+        // Preceding keys
+        if (precedingKeys != null && !precedingKeys.isEmpty()) {
+            for (DBDAttributeValue precedingKey : precedingKeys) {
                 if (hasCond) query.append(" AND ");
-                query.append(DBUtils.getQuotedIdentifier(getDataSource(), preceedingKeys.get(i).getAttribute().getName())).append(" = ?");
+                query.append(DBUtils.getQuotedIdentifier(getDataSource(), precedingKey.getAttribute().getName())).append(" = ?");
                 hasCond = true;
             }
         }
@@ -874,8 +1016,8 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
             try (DBCStatement dbStat = session.prepareStatement(DBCStatementType.QUERY, query.toString(), false, false, false)) {
                 int paramPos = 0;
 
-                if (preceedingKeys != null && !preceedingKeys.isEmpty()) {
-                    for (DBDAttributeValue precAttribute : preceedingKeys) {
+                if (precedingKeys != null && !precedingKeys.isEmpty()) {
+                    for (DBDAttributeValue precAttribute : precedingKeys) {
                         DBDValueHandler precValueHandler = DBUtils.findValueHandler(session, precAttribute.getAttribute());
                         precValueHandler.bindValueObject(session, dbStat, precAttribute.getAttribute(), paramPos++, precAttribute.getValue());
                     }
@@ -908,7 +1050,7 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
                             session,
                             Collections.singletonList(keyColumn),
                             Collections.singletonList(keyValueHandler),
-                            dbResult,
+                            JDBCUtils.requireResultSet(dbResult),
                             true,
                             false);
                     }
@@ -976,7 +1118,13 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
         return dialect instanceof JDBCSQLDialect && ((JDBCSQLDialect) dialect).supportsUpsertStatement();
     }
 
-    private void appendAttributeCriteria(@Nullable String tableAlias, SQLDialect dialect, StringBuilder query, DBSAttributeBase attribute, Object value) {
+    private void appendAttributeCriteria(
+        @Nullable String tableAlias,
+        SQLDialect dialect,
+        StringBuilder query,
+        DBSAttributeBase attribute,
+        Object value
+    ) {
         DBDPseudoAttribute pseudoAttribute = null;
         if (DBUtils.isPseudoAttribute(attribute)) {
             if (attribute instanceof DBDAttributeBindingMeta) {
@@ -1009,9 +1157,7 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
      * @param monitor progress monitor
      * @throws DBCException on error
      */
-    private void readRequiredMeta(DBRProgressMonitor monitor)
-    throws DBCException
-    {
+    private void readRequiredMeta(DBRProgressMonitor monitor) throws DBCException {
         if (!getDataSource().getContainer().isExtraMetadataReadEnabled()) {
             return;
         }
@@ -1124,11 +1270,10 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
         @Override
         public List<DBDLabelValuePair> getValueEntry(@NotNull Object keyValue) throws DBException {
             DBDDataFilter filter = new DBDDataFilter(this.filter);
-            List<DBDAttributeConstraint> constraints = filter.getConstraints();
-            DBDAttributeConstraint constraint = new DBDAttributeConstraint(keyColumn, constraints.size());
+            DBDAttributeConstraint constraint = new DBDAttributeConstraint(keyColumn, filter.getConstraintsCount());
             constraint.setValue(keyValue);
             constraint.setOperator(DBCLogicalOperator.EQUALS);
-            constraints.add(constraint);
+            filter.addConstraint(constraint);
             StringBuilder query = prepareQueryString(filter);
             try (DBCStatement dbStat = DBUtils.makeStatement(null, session, DBCStatementType.QUERY, query.toString(), 0, 1)) {
                 int paramPos = bindAttributes(dbStat);
@@ -1157,11 +1302,10 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
             long maxResults
         ) throws DBException {
             DBDDataFilter filter = new DBDDataFilter(this.filter);
-            List<DBDAttributeConstraint> constraints = filter.getConstraints();
-            DBDAttributeConstraint constraint = new DBDAttributeConstraint(keyColumn, constraints.size());
+            DBDAttributeConstraint constraint = new DBDAttributeConstraint(keyColumn, filter.getConstraintsCount());
             constraint.setValue(value);
             constraint.setOperator(isPreceeding ^ sortAsc? DBCLogicalOperator.GREATER_EQUALS : DBCLogicalOperator.LESS);
-            constraints.add(constraint);
+            filter.addConstraint(constraint);
             StringBuilder query = prepareQueryString(filter);
             appendSortingClause(query, isPreceeding);
             try (DBCStatement dbStat = DBUtils.makeStatement(null, session, DBCStatementType.QUERY, query.toString(), offset, maxResults)) {
@@ -1193,16 +1337,19 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
         @NotNull
         @Override
         public List<DBDLabelValuePair> getSimilarValuesNear(
-            @NotNull Object pattern, boolean caseInsensitive, boolean byDesc,
-            Object value, boolean isPreceeding,
-            long offset, long maxResults
+            @NotNull Object pattern,
+            boolean caseInsensitive,
+            boolean byDesc,
+            Object value,
+            boolean isPreceeding,
+            long offset,
+            long maxResults
         ) throws DBException {
             DBDDataFilter filter = new DBDDataFilter(this.filter);
-            List<DBDAttributeConstraint> constraints = filter.getConstraints();
-            DBDAttributeConstraint constraint = new DBDAttributeConstraint(keyColumn, constraints.size());
+            DBDAttributeConstraint constraint = new DBDAttributeConstraint(keyColumn, filter.getConstraintsCount());
             constraint.setValue(value);
             constraint.setOperator(isPreceeding ^ sortAsc? DBCLogicalOperator.GREATER_EQUALS : DBCLogicalOperator.LESS);
-            constraints.add(constraint);
+            filter.addConstraint(constraint);
             StringBuilder query = prepareQueryString(filter);
             appendByPatternCondition(query, filter, pattern, caseInsensitive, byDesc);
             appendSortingClause(query, isPreceeding);
@@ -1228,7 +1375,7 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
             }
             query.append(" FROM ").append(DBUtils.getObjectFullName(JDBCTable.this, DBPEvaluationContext.DML));
 
-            if (!filter.getConstraints().isEmpty()) {
+            if (filter.getConstraintsCount() > 0) {
                 query.append(" WHERE ");
             }
 
@@ -1245,7 +1392,7 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
                         session,
                         Collections.singletonList(keyColumn),
                         Collections.singletonList(keyValueHandler),
-                        dbResult,
+                        JDBCUtils.requireResultSet(dbResult),
                         true,
                         false);
                 }
@@ -1261,7 +1408,7 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
             boolean caseInsensitive,
             boolean byDesc
         ) throws DBException {
-            if (!existingFilter.getConstraints().isEmpty()) {
+            if (existingFilter.getConstraintsCount() > 0) {
                 query.append(" AND ");
             } else {
                 query.append(" WHERE ");
@@ -1269,7 +1416,7 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
             DBDDataFilter patternFilter = prepareByPatternCondition(pattern, caseInsensitive, byDesc);
             query.append("(");
             getDataSource().getSQLDialect().getQueryGenerator().appendConditionString(patternFilter, getDataSource(), null, query, false);
-            // handle custom expression for decription assuming it returns string
+            // handle custom expression for description assuming it returns string
             if (CommonUtils.isNotEmpty(descColumns) && (descAttributes == null || descAttributes.isEmpty())) {
                 if (patternFilter.hasConditions()) {
                     query.append(" OR ");
@@ -1284,8 +1431,7 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
             DBDDataFilter filter = new DBDDataFilter();
             filter.setAnyConstraint(true);
 
-            List<DBDAttributeConstraint> constraints = filter.getConstraints();
-            DBDAttributeConstraint keyConstraint = new DBDAttributeConstraint(keyColumn, constraints.size());
+            DBDAttributeConstraint keyConstraint = new DBDAttributeConstraint(keyColumn, filter.getConstraintsCount());
             if (keyColumn.getDataKind() == DBPDataKind.STRING) {
                 boolean ilikeUsable = ArrayUtils.contains(keyValueHandler.getSupportedOperators(keyColumn), DBCLogicalOperator.ILIKE);
                 keyConstraint.setValue("%" + pattern + "%");
@@ -1300,7 +1446,7 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
                 keyConstraint.setOperator(DBCLogicalOperator.EQUALS);
             }
             if (keyConstraint.getValue() != null) {
-                constraints.add(keyConstraint);
+                filter.addConstraint(keyConstraint);
             }
             // Add desc columns conditions
             if (byDesc && pattern instanceof CharSequence) {
@@ -1308,10 +1454,10 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
                     if (a.attr.getDataKind() == DBPDataKind.STRING) {
                         final DBDValueHandler valueHandler = DBUtils.findValueHandler(session, a.attr);
                         boolean ilikeUsable = ArrayUtils.contains(valueHandler.getSupportedOperators(a.attr), DBCLogicalOperator.ILIKE);
-                        DBDAttributeConstraint descConstraint = new DBDAttributeConstraint(a.attr, constraints.size());
+                        DBDAttributeConstraint descConstraint = new DBDAttributeConstraint(a.attr, filter.getConstraintsCount());
                         descConstraint.setValue("%" + pattern + "%");
                         descConstraint.setOperator(caseInsensitive && ilikeUsable ? DBCLogicalOperator.ILIKE : DBCLogicalOperator.LIKE);
-                        constraints.add(descConstraint);
+                        filter.addConstraint(descConstraint);
                     }
                 }
             }
@@ -1350,7 +1496,7 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
             }
         }
 
-        private void appendSortingClause(@NotNull StringBuilder query, boolean isPreceeding) {
+        private void appendSortingClause(@NotNull StringBuilder query, boolean isPreceding) {
             if (isKeyComparable() || sortByDesc) {
                 query.append(" ORDER BY ");
                 if (sortByDesc) {
@@ -1359,7 +1505,7 @@ public abstract class JDBCTable<DATASOURCE extends DBPDataSource, CONTAINER exte
                 } else {
                     query.append(DBUtils.getQuotedIdentifier(keyColumn));
                 }
-                if (sortAsc ^ isPreceeding) {
+                if (sortAsc ^ isPreceding) {
                     query.append(" ASC");
                 } else {
                     query.append(" DESC");

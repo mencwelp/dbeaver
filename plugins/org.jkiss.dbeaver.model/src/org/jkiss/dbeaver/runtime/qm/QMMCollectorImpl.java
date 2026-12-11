@@ -29,6 +29,7 @@ import org.jkiss.dbeaver.model.qm.*;
 import org.jkiss.dbeaver.model.qm.meta.*;
 import org.jkiss.dbeaver.model.runtime.AbstractJob;
 import org.jkiss.dbeaver.model.runtime.DBRProgressMonitor;
+import org.jkiss.dbeaver.model.runtime.VoidProgressMonitor;
 import org.jkiss.dbeaver.runtime.DBWorkbench;
 import org.jkiss.dbeaver.utils.RuntimeUtils;
 import org.jkiss.utils.CommonUtils;
@@ -57,11 +58,13 @@ public class QMMCollectorImpl extends DefaultExecutionHandler implements QMMColl
 
     // Temporary event pool
     private final List<QMMetaEvent> eventPool = new ArrayList<>();
+    private final Object dispatchLock = new Object();
+    private final EventDispatcher eventDispatcher = new EventDispatcher();
     // Sync object
     private final Object historySync = new Object();
     // History (may be purged when limit reached)
     private List<QMMetaEvent> pastEvents = new ArrayList<>();
-    private boolean running = true;
+    private volatile boolean running = true;
     private long eventDispatchPeriod = 250;
 
     public QMMCollectorImpl() {
@@ -70,7 +73,7 @@ public class QMMCollectorImpl extends DefaultExecutionHandler implements QMMColl
         if (qmConfigurationProvider != null) {
             eventDispatchPeriod = qmConfigurationProvider.getEventDispatchPeriod();
         }
-        new EventDispatcher().schedule(eventDispatchPeriod);
+        eventDispatcher.schedule(eventDispatchPeriod);
     }
 
     public void dispose() {
@@ -87,18 +90,31 @@ public class QMMCollectorImpl extends DefaultExecutionHandler implements QMMColl
                 }
             }
         }
+        running = false;
+        flushPendingEvents();
+        eventDispatcher.cancel();
         synchronized (listeners) {
             if (!listeners.isEmpty()) {
                 log.warn("Some QM meta collector listeners are still open: " + listeners);
                 listeners.clear();
             }
         }
-        int waitCount = 0;
-        while (!isEventPoolEmpty() && waitCount < MAX_WAIT_COUNT) {
-            waitCount++;
-            RuntimeUtils.pause((int) eventDispatchPeriod);
+    }
+
+    public void flushPendingEvents() {
+        // Wait for any in-flight dispatch and persist events added while the QMDB session was opening.
+        synchronized (dispatchLock) {
+            int waitCount = 0;
+            while (!isEventPoolEmpty() && waitCount++ < MAX_WAIT_COUNT) {
+                dispatchEvents(new VoidProgressMonitor());
+                if (!isEventPoolEmpty()) {
+                    RuntimeUtils.pause((int) eventDispatchPeriod);
+                }
+            }
+            if (!isEventPoolEmpty()) {
+                log.warn("Query manager events could not be flushed before shutdown");
+            }
         }
-        running = false;
     }
 
     private boolean isEventPoolEmpty() {
@@ -159,43 +175,101 @@ public class QMMCollectorImpl extends DefaultExecutionHandler implements QMMColl
         final long timestamp,
         final @NotNull DBPDataSource dataSource
     ) {
+        if (isMetadataQuery(object) && isSkipMetadataQueries()) {
+            return;
+        }
         try {
             String sessionId = QMUtils.getQmSessionId(dataSource);
+            boolean firstEvent;
             synchronized (eventPool) {
+                firstEvent = eventPool.isEmpty();
                 eventPool.add(new QMMetaEvent(object, action, timestamp, sessionId));
             }
-            // may be send event here
+            if (firstEvent) {
+                eventDispatcher.wakeUp();
+            }
         } catch (DBException e) {
             log.error("Failed to fire qm meta event", e);
         }
     }
 
+    private static boolean isSkipMetadataQueries() {
+        return DBWorkbench.getPlatform().getPreferenceStore()
+            .getBoolean(QMConstants.PROP_SKIP_METADATA_QUERIES);
+    }
+
+    private static boolean isMetadataQuery(@NotNull QMMObject object) {
+        DBCExecutionPurpose purpose = switch (object) {
+            case QMMStatementExecuteInfo execute -> execute.getStatement().getPurpose();
+            case QMMStatementInfo statement -> statement.getPurpose();
+            default -> null;
+        };
+        return purpose == DBCExecutionPurpose.META;
+    }
+
     @NotNull
     private List<QMMetaEvent> obtainEvents() {
+        List<QMMetaEvent> events;
         synchronized (eventPool) {
             if (eventPool.isEmpty()) {
                 return Collections.emptyList();
             }
-            // qm session id might be null if database migration is in progress for single user product
-            if (DBWorkbench.getPlatform().getApplication() instanceof QMSessionProvider qmSessionProvider) {
-                for (QMMetaEvent event : eventPool) {
-                    if (event.getSessionId() != null) {
-                        continue;
-                    }
-                    var workspace = DBWorkbench.getPlatform().getWorkspace();
-                    if (workspace == null) {
-                        continue;
-                    }
-                    var sessionId = qmSessionProvider.getQueryManagerSessionId();
-                    if (sessionId == null) {
-                        return Collections.emptyList();
-                    }
-                    event.setSessionId(sessionId);
+            events = new ArrayList<>(eventPool);
+        }
+        // Opening the QM session can start QMDB; do not hold the pool lock while it does so.
+        if (DBWorkbench.getPlatform().getApplication() instanceof QMSessionProvider qmSessionProvider) {
+            for (QMMetaEvent event : events) {
+                if (event.getSessionId() != null) {
+                    continue;
+                }
+                var workspace = DBWorkbench.getPlatform().getWorkspace();
+                if (workspace == null) {
+                    continue;
+                }
+                var sessionId = qmSessionProvider.getQueryManagerSessionId();
+                if (sessionId == null) {
+                    return Collections.emptyList();
+                }
+                event.setSessionId(sessionId);
+            }
+        }
+        synchronized (eventPool) {
+            eventPool.subList(0, events.size()).clear();
+        }
+        return events;
+    }
+
+    private void dispatchEvents(@NotNull DBRProgressMonitor monitor) {
+        final List<QMMetaEvent> events = obtainEvents();
+        List<Long> sessionsToClose;
+        synchronized (connectionMap) {
+            sessionsToClose = new ArrayList<>(closedConnections);
+            closedConnections.clear();
+        }
+        if (!events.isEmpty()) {
+            final List<QMMetaListener> currentListeners = getListeners();
+            for (QMMetaListener listener : currentListeners) {
+                try {
+                    listener.metaInfoChanged(monitor, events);
+                } catch (Throwable e) {
+                    log.error("Error notifying event listener", e);
                 }
             }
-            List<QMMetaEvent> events = new ArrayList<>(eventPool);
-            eventPool.clear();
-            return events;
+            synchronized (historySync) {
+                pastEvents.addAll(events);
+                int size = pastEvents.size();
+                if (size > MAX_HISTORY_EVENTS) {
+                    pastEvents = new ArrayList<>(pastEvents.subList(size - MAX_HISTORY_EVENTS, size));
+                }
+            }
+        }
+        synchronized (connectionMap) {
+            for (Long sessionId : sessionsToClose) {
+                final QMMConnectionInfo session = connectionMap.get(sessionId);
+                if (session != null && session.isClosed()) {
+                    connectionMap.remove(sessionId);
+                }
+            }
         }
     }
 
@@ -222,10 +296,7 @@ public class QMMCollectorImpl extends DefaultExecutionHandler implements QMMColl
             final long contextId = context.getContextId();
             QMMConnectionInfo connection = connectionMap.get(contextId);
             if (connection == null) {
-                connection = new QMMConnectionInfo(
-                    context,
-                    transactional
-                );
+                connection = new QMMConnectionInfo(context, transactional);
                 connectionMap.put(contextId, connection);
             } else {
                 // This session may already be in cache in case of reconnect/invalidate
@@ -236,7 +307,9 @@ public class QMMCollectorImpl extends DefaultExecutionHandler implements QMMColl
             // Remove from closed sessions (in case of re-opened connection)
             closedConnections.remove(contextId);
             // Notify
-            tryFireMetaEvent(connection, QMEventAction.BEGIN, connection.getOpenTime(), context);
+            if (connection.isLoggingEnabled()) {
+                tryFireMetaEvent(connection, QMEventAction.BEGIN, connection.getOpenTime(), context);
+            }
         }
     }
 
@@ -245,18 +318,24 @@ public class QMMCollectorImpl extends DefaultExecutionHandler implements QMMColl
         QMMConnectionInfo connectionInfo = getConnectionInfo(context);
         if (connectionInfo != null) {
             connectionInfo.setTransactional(transactional);
-            tryFireMetaEvent(connectionInfo, QMEventAction.UPDATE, connectionInfo.getOpenTime(), context);
+            if (connectionInfo.isLoggingEnabled()) {
+                tryFireMetaEvent(connectionInfo, QMEventAction.UPDATE, connectionInfo.getOpenTime(), context);
+            }
         }
     }
 
     @Override
     public void handleContextClose(@NotNull DBCExecutionContext context) {
-        QMMConnectionInfo session = getConnectionInfo(context);
-        if (session != null) {
-            session.close();
-            tryFireMetaEvent(session, QMEventAction.END, session.getCloseTime(), context);
+        synchronized (connectionMap) {
+            QMMConnectionInfo session = getConnectionInfo(context);
+            if (session != null) {
+                session.close();
+                if (session.isLoggingEnabled()) {
+                    tryFireMetaEvent(session, QMEventAction.END, session.getCloseTime(), context);
+                }
+            }
+            closedConnections.add(context.getContextId());
         }
-        closedConnections.add(context.getContextId());
     }
 
     @Override
@@ -264,10 +343,12 @@ public class QMMCollectorImpl extends DefaultExecutionHandler implements QMMColl
         QMMConnectionInfo sessionInfo = getConnectionInfo(context);
         if (sessionInfo != null) {
             QMMTransactionInfo oldTxn = sessionInfo.changeTransactional(!autoCommit);
-            if (oldTxn != null) {
-                tryFireMetaEvent(oldTxn, QMEventAction.END, oldTxn.getCloseTime(), context);
+            if (sessionInfo.isLoggingEnabled()) {
+                if (oldTxn != null) {
+                    tryFireMetaEvent(oldTxn, QMEventAction.END, oldTxn.getCloseTime(), context);
+                }
+                tryFireMetaEvent(sessionInfo, QMEventAction.UPDATE, System.currentTimeMillis(), context);
             }
-            tryFireMetaEvent(sessionInfo, QMEventAction.UPDATE, System.currentTimeMillis(), context);
         }
     }
 
@@ -276,7 +357,7 @@ public class QMMCollectorImpl extends DefaultExecutionHandler implements QMMColl
         QMMConnectionInfo sessionInfo = getConnectionInfo(context);
         if (sessionInfo != null) {
             QMMTransactionInfo oldTxn = sessionInfo.commit();
-            if (oldTxn != null) {
+            if (sessionInfo.isLoggingEnabled() && oldTxn != null) {
                 tryFireMetaEvent(oldTxn, QMEventAction.END, oldTxn.getCloseTime(), context);
             }
         }
@@ -287,8 +368,8 @@ public class QMMCollectorImpl extends DefaultExecutionHandler implements QMMColl
         QMMConnectionInfo sessionInfo = getConnectionInfo(context);
         if (sessionInfo != null) {
             QMMObject oldTxn = sessionInfo.rollback(savepoint);
-            if (oldTxn != null) {
-                tryFireMetaEvent(oldTxn, QMEventAction.END, sessionInfo.getCloseTime(), context);
+            if (sessionInfo.isLoggingEnabled() && oldTxn != null) {
+                tryFireMetaEvent(oldTxn, QMEventAction.END, oldTxn.getCloseTime(), context);
             }
         }
     }
@@ -299,7 +380,9 @@ public class QMMCollectorImpl extends DefaultExecutionHandler implements QMMColl
         QMMConnectionInfo session = getConnectionInfo(executionContext);
         if (session != null) {
             QMMStatementInfo stat = session.openStatement(statement);
-            tryFireMetaEvent(stat, QMEventAction.BEGIN, stat.getOpenTime(), executionContext);
+            if (session.isLoggingEnabled()) {
+                tryFireMetaEvent(stat, QMEventAction.BEGIN, stat.getOpenTime(), executionContext);
+            }
         } else {
             log.warn("QM session for '" + executionContext + "' is missing in cache. "
                 + "Cannot handle statement '" + statement + "' open.");
@@ -313,7 +396,7 @@ public class QMMCollectorImpl extends DefaultExecutionHandler implements QMMColl
             QMMStatementInfo stat = session.closeStatement(statement, rows);
             if (stat == null) {
                 log.warn("Can't properly handle statement close");
-            } else {
+            } else if (session.isLoggingEnabled()) {
                 tryFireMetaEvent(stat, QMEventAction.END, stat.getCloseTime(), statement.getSession().getExecutionContext());
             }
         }
@@ -324,7 +407,7 @@ public class QMMCollectorImpl extends DefaultExecutionHandler implements QMMColl
         QMMConnectionInfo session = getConnectionInfo(statement.getSession().getExecutionContext());
         if (session != null) {
             QMMStatementExecuteInfo exec = session.beginExecution(statement);
-            if (exec != null) {
+            if (session.isLoggingEnabled() && exec != null) {
                 tryFireMetaEvent(exec, QMEventAction.BEGIN, exec.getOpenTime(), statement.getSession().getExecutionContext());
             }
         }
@@ -335,7 +418,7 @@ public class QMMCollectorImpl extends DefaultExecutionHandler implements QMMColl
         QMMConnectionInfo session = getConnectionInfo(statement.getSession().getExecutionContext());
         if (session != null) {
             QMMStatementExecuteInfo exec = session.endExecution(statement, rows, error);
-            if (exec != null) {
+            if (session.isLoggingEnabled() && exec != null) {
                 tryFireMetaEvent(exec, QMEventAction.END, exec.getCloseTime(), statement.getSession().getExecutionContext());
             }
         }
@@ -346,7 +429,7 @@ public class QMMCollectorImpl extends DefaultExecutionHandler implements QMMColl
         QMMConnectionInfo session = getConnectionInfo(resultSet.getSession().getExecutionContext());
         if (session != null) {
             QMMStatementExecuteInfo exec = session.beginFetch(resultSet);
-            if (exec != null) {
+            if (session.isLoggingEnabled() && exec != null) {
                 tryFireMetaEvent(exec, QMEventAction.UPDATE, System.currentTimeMillis(), resultSet.getSession().getExecutionContext());
             }
         }
@@ -357,7 +440,7 @@ public class QMMCollectorImpl extends DefaultExecutionHandler implements QMMColl
         QMMConnectionInfo session = getConnectionInfo(resultSet.getSession().getExecutionContext());
         if (session != null) {
             QMMStatementExecuteInfo exec = session.endFetch(resultSet, rowCount);
-            if (exec != null) {
+            if (session.isLoggingEnabled() && exec != null) {
                 tryFireMetaEvent(exec, QMEventAction.UPDATE, System.currentTimeMillis(), resultSet.getSession().getExecutionContext());
             }
         }
@@ -373,7 +456,7 @@ public class QMMCollectorImpl extends DefaultExecutionHandler implements QMMColl
 
         if (executionContext != null) {
             QMMStatementExecuteInfo execution = executionContext.execution(resultSet.getSourceStatement(), error);
-            if (execution != null) {
+            if (executionContext.isLoggingEnabled() && execution != null) {
                 tryFireMetaEvent(execution, QMEventAction.UPDATE, System.currentTimeMillis(), resultSet.getSession().getExecutionContext());
             }
         }
@@ -401,45 +484,8 @@ public class QMMCollectorImpl extends DefaultExecutionHandler implements QMMColl
         @NotNull
         @Override
         protected IStatus run(@NotNull DBRProgressMonitor monitor) {
-            final List<QMMetaEvent> events;
-            List<Long> sessionsToClose;
-            synchronized (QMMCollectorImpl.this) {
-                events = obtainEvents();
-                sessionsToClose = closedConnections;
-                closedConnections.clear();
-            }
-            if (!events.isEmpty()) {
-                final List<QMMetaListener> listeners = getListeners();
-                if (!listeners.isEmpty() && !events.isEmpty()) {
-                    // Dispatch all events
-                    for (QMMetaListener listener : listeners) {
-                        try {
-                            listener.metaInfoChanged(monitor, events);
-                        } catch (Throwable e) {
-                            log.error("Error notifying event listener", e);
-                        }
-                    }
-                }
-                synchronized (historySync) {
-                    pastEvents.addAll(events);
-                    int size = pastEvents.size();
-                    if (size > MAX_HISTORY_EVENTS) {
-                        pastEvents = new ArrayList<>(pastEvents.subList(
-                            size - MAX_HISTORY_EVENTS,
-                            size));
-                    }
-                }
-            }
-            // Cleanup closed sessions
-            synchronized (connectionMap) {
-                for (Long sessionId : sessionsToClose) {
-                    final QMMConnectionInfo session = connectionMap.get(sessionId);
-                    if (session != null && !session.isClosed()) {
-                        // It is possible (rarely) that session was reopened before event dispatcher run
-                        // In that case just ignore it
-                        connectionMap.remove(sessionId);
-                    }
-                }
+            synchronized (dispatchLock) {
+                dispatchEvents(monitor);
             }
             if (isRunning()) {
                 this.schedule(eventDispatchPeriod);

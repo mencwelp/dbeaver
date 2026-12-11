@@ -362,6 +362,26 @@ public class FireBirdMetaModel extends GenericMetaModel
         return JDBCUtils.safeGetBytes(dbResult, "RDB$VIEW_BLR") == null ? 0 : 1;
     }
 
+    @Override
+    @NotNull
+    public JDBCStatement prepareTableColumnLoadStatement(@NotNull JDBCSession session, @NotNull GenericStructContainer owner, @Nullable GenericTableBase forTable) throws SQLException {
+        if (forTable instanceof FireBirdTableBase table) {
+            // Read domains before opening the column result set so the column constructors don't open another metadata session.
+            table.setColumnDomains(FireBirdUtils.readColumnDomains(session, forTable));
+        } else if (forTable == null) {
+            // Bulk column loading constructs columns for many tables from one result set.
+            // Populate their domain caches first to avoid a metadata session per table.
+            Map<String, Map<String, FireBirdColumnDomain>> domainsByTable = FireBirdUtils.readAllColumnDomains(session);
+            for (Map.Entry<String, Map<String, FireBirdColumnDomain>> entry : domainsByTable.entrySet()) {
+                GenericTableBase cachedTable = owner.getTableCache().getCachedObject(entry.getKey());
+                if (cachedTable instanceof FireBirdTableBase table) {
+                    table.setColumnDomains(entry.getValue());
+                }
+            }
+        }
+        return super.prepareTableColumnLoadStatement(session, owner, forTable);
+    }
+
 /*
     @Override
     public JDBCStatement prepareTableColumnLoadStatement(@NotNull JDBCSession session, @NotNull GenericStructContainer owner, @Nullable GenericTableBase forTable) throws SQLException {
@@ -444,8 +464,7 @@ public class FireBirdMetaModel extends GenericMetaModel
 
     @Override
     public JDBCStatement prepareUniqueConstraintsLoadStatement(@NotNull JDBCSession session, @NotNull GenericStructContainer owner, @Nullable GenericTableBase forParent) throws SQLException {
-        return session.prepareStatement(
-            "select " +
+        String sql = "select " +
                 "RC.RDB$RELATION_NAME TABLE_NAME," +
                 "ISGMT.RDB$FIELD_NAME as COLUMN_NAME," +
                 "CAST((ISGMT.RDB$FIELD_POSITION + 1) as SMALLINT) as KEY_SEQ," +
@@ -455,8 +474,13 @@ public class FireBirdMetaModel extends GenericMetaModel
                 "RDB$RELATION_CONSTRAINTS RC " +
                 "INNER JOIN RDB$INDEX_SEGMENTS ISGMT ON RC.RDB$INDEX_NAME = ISGMT.RDB$INDEX_NAME " +
                 "where RC.RDB$CONSTRAINT_TYPE IN ('PRIMARY KEY','UNIQUE') " +
-                (forParent == null ? "" : "AND RC.RDB$RELATION_NAME = '" + forParent.getName()) + "' " +
-                "ORDER BY ISGMT.RDB$FIELD_NAME ");
+                (forParent == null ? "" : "AND RC.RDB$RELATION_NAME = ? ") +
+                "ORDER BY ISGMT.RDB$FIELD_NAME ";
+        JDBCPreparedStatement dbStat = session.prepareStatement(sql);
+        if (forParent != null) {
+            dbStat.setString(1, forParent.getName());
+        }
+        return dbStat;
     }
 
     @Override

@@ -36,6 +36,7 @@ import org.jkiss.utils.CommonUtils;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 
 /**
  * Client-side data container.
@@ -48,14 +49,33 @@ public class ResultSetDataContainer implements DBSDataContainer, DBPContextProvi
     private final IResultSetController controller;
     private final DBSDataContainer dataContainer;
     private final ResultSetModel model;
-    private ResultSetDataContainerOptions options;
+    private final ResultSetDataContainerOptions options;
     private boolean filterAttributes;
 
-    public ResultSetDataContainer(IResultSetController controller, ResultSetDataContainerOptions options) {
+    public ResultSetDataContainer(@NotNull IResultSetController controller, @NotNull ResultSetDataContainerOptions options) {
+        this(
+            controller,
+            Objects.requireNonNull(controller.getDataContainer()),
+            controller.getModel(),
+            options
+        );
+    }
+
+    public ResultSetDataContainer(
+        @NotNull IResultSetController controller,
+        @NotNull DBSDataContainer dataContainer,
+        @NotNull ResultSetModel model,
+        @NotNull ResultSetDataContainerOptions options
+    ) {
         this.controller = controller;
-        this.dataContainer = controller.getDataContainer();
-        this.model = controller.getModel();
+        this.dataContainer = dataContainer;
+        this.model = model;
         this.options = options;
+    }
+
+    @NotNull
+    public ResultSetDataContainerOptions getOptions() {
+        return options;
     }
 
     @Override
@@ -68,7 +88,7 @@ public class ResultSetDataContainer implements DBSDataContainer, DBPContextProvi
         return dataContainer.getParentObject();
     }
 
-    @NotNull
+    @Nullable
     @Override
     public DBPDataSource getDataSource() {
         return dataContainer.getDataSource();
@@ -80,17 +100,13 @@ public class ResultSetDataContainer implements DBSDataContainer, DBPContextProvi
         return new String[] {FEATURE_DATA_SELECT, FEATURE_DATA_COUNT, FEATURE_DATA_READ_FETCHED};
     }
 
-    public ResultSetDataContainerOptions getOptions() {
-        return options;
-    }
-
     @NotNull
     @Override
     public DBCStatistics readData(
         @Nullable DBCExecutionSource source,
         @NotNull DBCSession session,
         @NotNull DBDDataReceiver dataReceiver,
-        DBDDataFilter dataFilter,
+        @Nullable DBDDataFilter dataFilter,
         long firstRow,
         long maxRows,
         long flags,
@@ -102,7 +118,7 @@ public class ResultSetDataContainer implements DBSDataContainer, DBPContextProvi
 
         filterAttributes = selectedColumnsOnly;
 
-        if (fetchedRowsOnly || selectedRowsOnly || selectedColumnsOnly) {
+        if ((fetchedRowsOnly || selectedRowsOnly || selectedColumnsOnly) && (dataFilter == null || !dataFilter.hasConditions())) {
             long startTime = System.currentTimeMillis();
             DBCStatistics statistics = new DBCStatistics();
             statistics.setExecuteTime(System.currentTimeMillis() - startTime);
@@ -128,7 +144,7 @@ public class ResultSetDataContainer implements DBSDataContainer, DBPContextProvi
     }
 
     private boolean proceedFetchedRowsOnly(long flags) {
-        return (flags & DBSDataContainer.FLAG_USE_FETCHED_ROWS) != 0;
+        return (flags & DBSDataContainer.FLAG_USE_FETCHED_ROWS) != 0 || options.isForceFetchedRowsOnly();
     }
 
     private boolean proceedSelectedColumnsOnly(long flags) {

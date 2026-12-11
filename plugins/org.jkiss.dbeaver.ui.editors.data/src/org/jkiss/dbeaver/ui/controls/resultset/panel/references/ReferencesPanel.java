@@ -26,6 +26,7 @@ import org.eclipse.swt.layout.FillLayout;
 import org.eclipse.swt.widgets.Composite;
 import org.eclipse.swt.widgets.Control;
 import org.jkiss.dbeaver.ui.DataEditorFeatures;
+import org.jkiss.dbeaver.ui.UIExecutionQueue;
 import org.jkiss.dbeaver.ui.UIUtils;
 import org.jkiss.dbeaver.ui.controls.resultset.IResultSetPresentation;
 import org.jkiss.dbeaver.ui.controls.resultset.IResultSetSelection;
@@ -67,7 +68,7 @@ public class ReferencesPanel extends ResultSetPanelBase {
         this.referencesPlaceholder = new Composite(parent, SWT.NONE);
         this.referencesPlaceholder.setLayout(new FillLayout());
 
-        ResultSetPanelRefresher.installOn(this, presentation);
+        ResultSetPanelRefresher.installOn(this, referencesPlaceholder, presentation);
 
         if (presentation instanceof ISelectionProvider sp) {
             ISelectionChangedListener selectionListener = new ISelectionChangedListener() {
@@ -80,16 +81,21 @@ public class ReferencesPanel extends ResultSetPanelBase {
                     if (!(event.getSelection() instanceof IResultSetSelection rss)) {
                         return;
                     }
-                    List<ResultSetRow> selectedItems = rss.getSelectedRows();
-                    if (CommonUtils.equalObjects(prevSelection, selectedItems)) {
-                        return;
-                    }
-                    this.prevSelection = selectedItems;
-                    getResultsContainer().refreshReferences(false);
+                    UIExecutionQueue.queueExec(() -> {
+                        if (referencesPlaceholder.isDisposed() || presentation.getController().getVisiblePanel() != ReferencesPanel.this) {
+                            return;
+                        }
+                        List<ResultSetRow> selectedItems = rss.getSelectedRows();
+                        if (CommonUtils.equalObjects(prevSelection, selectedItems)) {
+                            return;
+                        }
+                        this.prevSelection = selectedItems;
+                        getResultsContainer().refreshReferences(false);
+                    });
                 }
             };
             sp.addSelectionChangedListener(selectionListener);
-            presentation.getControl().addDisposeListener(e -> sp.removeSelectionChangedListener(selectionListener));
+            referencesPlaceholder.addDisposeListener(e -> sp.removeSelectionChangedListener(selectionListener));
         }
 
         DataEditorFeatures.RESULT_SET_PANEL_REFS.use();

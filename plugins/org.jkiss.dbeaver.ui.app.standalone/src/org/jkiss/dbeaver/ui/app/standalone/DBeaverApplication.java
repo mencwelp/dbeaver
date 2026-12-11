@@ -23,6 +23,7 @@ import org.eclipse.equinox.app.IApplication;
 import org.eclipse.equinox.app.IApplicationContext;
 import org.eclipse.jface.window.Window;
 import org.eclipse.osgi.service.datalocation.Location;
+import org.eclipse.osgi.util.NLS;
 import org.eclipse.swt.SWT;
 import org.eclipse.swt.graphics.Resource;
 import org.eclipse.swt.widgets.Display;
@@ -47,21 +48,23 @@ import org.jkiss.dbeaver.model.app.DBPPlatform;
 import org.jkiss.dbeaver.model.app.DBPWorkspace;
 import org.jkiss.dbeaver.model.cli.CLIConstants;
 import org.jkiss.dbeaver.model.cli.CLIProcessResult;
+import org.jkiss.dbeaver.model.impl.app.ApplicationRegistry;
+import org.jkiss.dbeaver.model.impl.app.BaseApplicationImpl;
 import org.jkiss.dbeaver.model.impl.app.BaseWorkspaceImpl;
 import org.jkiss.dbeaver.model.preferences.DBPPreferenceStore;
 import org.jkiss.dbeaver.model.rcp.DesktopApplicationImpl;
 import org.jkiss.dbeaver.registry.ApplicationPolicyProvider;
-import org.jkiss.dbeaver.registry.BasePlatformImpl;
 import org.jkiss.dbeaver.registry.SWTBrowserRegistry;
 import org.jkiss.dbeaver.registry.timezone.TimezoneRegistry;
 import org.jkiss.dbeaver.registry.updater.VersionDescriptor;
 import org.jkiss.dbeaver.runtime.DBWorkbench;
 import org.jkiss.dbeaver.runtime.ui.DBPPlatformUI;
 import org.jkiss.dbeaver.runtime.ui.console.ConsoleUserInterface;
+import org.jkiss.dbeaver.ui.app.standalone.internal.CoreApplicationMessages;
 import org.jkiss.dbeaver.ui.app.standalone.internal.WorkbenchPatcher;
 import org.jkiss.dbeaver.ui.app.standalone.rpc.DBeaverInstanceServer;
 import org.jkiss.dbeaver.ui.app.standalone.rpc.IInstanceController;
-import org.jkiss.dbeaver.ui.app.standalone.update.VersionUpdateDialog;
+import org.jkiss.dbeaver.ui.services.UIServiceApplicationVersionDialog;
 import org.jkiss.dbeaver.utils.GeneralUtils;
 import org.jkiss.dbeaver.utils.RuntimeUtils;
 import org.jkiss.dbeaver.utils.SystemVariablesResolver;
@@ -73,8 +76,12 @@ import org.osgi.framework.Version;
 
 import java.io.*;
 import java.lang.reflect.Field;
+import java.net.URI;
 import java.net.URL;
-import java.nio.file.*;
+import java.nio.file.FileVisitResult;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Properties;
 import java.util.Set;
@@ -101,7 +108,6 @@ public class DBeaverApplication extends DesktopApplicationImpl implements DBPApp
 
     private static final String PROP_EXIT_CODE = "eclipse.exitcode"; //$NON-NLS-1$
 
-    public static final String DEFAULT_WORKSPACE_FOLDER = "workspace6";
     public static final String DEFAULT_WORKSPACES_FILE = ".workspaces";
     public static final String POLICY_WD_CHECK_SUPPRESS = "policy.wd.check.disabled"; //$NON-NLS-1$
 
@@ -110,8 +116,17 @@ public class DBeaverApplication extends DesktopApplicationImpl implements DBPApp
     private static final String RESET_WORKSPACE_CONFIGURATION = "reset_workspace_configuration";
     private static final String DEFAULT_PROJECT_NAME = "General";
 
+    /**
+     * Specified in {@code dbeaver.ini} as a JVM parameter during packaging. Possible values are:
+     * <ul>
+     *     <li>{@code zip}, {@code exe}, {@code msstore} on Windows;</li>
+     *     <li>{@code deb}, {@code rpm} on Linux;</li>
+     *     <li>{@code dmg} on macOS.</li>
+     * </ul>
+     */
+    public static final String PROP_DISTRIBUTION_TYPE = "dbeaver.distribution.type";
+
     private final Path FILE_WITH_WORKSPACES;
-    private final Path defaultWorkspacePath;
 
     static boolean WORKSPACE_MIGRATED = false;
 
@@ -134,25 +149,16 @@ public class DBeaverApplication extends DesktopApplicationImpl implements DBPApp
     private long lastUserActivityTime = -1;
 
     public DBeaverApplication() {
-        this(BasePlatformImpl.DBEAVER_DATA_DIR, DEFAULT_WORKSPACE_FOLDER, DEFAULT_WORKSPACES_FILE);
+        this(BaseApplicationImpl.DBEAVER_DATA_DIR, DEFAULT_WORKSPACE_FOLDER, DEFAULT_WORKSPACES_FILE);
     }
 
-    protected DBeaverApplication(String defaultWorkspaceLocation, String defaultAppWorkspaceName, String defaultWorkspacesFile) {
-
-        // Explicitly set UTF-8 as default file encoding
-        // In some places Eclipse reads this property directly.
-        //System.setProperty(StandardConstants.ENV_FILE_ENCODING, GeneralUtils.UTF8_ENCODING);
-
-        // Detect default workspace location
-        // Since 6.1.3 it is different for different OSes
-        // Windows: %AppData%/DBeaverData
-        // MacOS: ~/Library/DBeaverData
-        // Linux: $XDG_DATA_HOME/DBeaverData
-        String workingDirectory = RuntimeUtils.getWorkingDirectory(defaultWorkspaceLocation);
-
-        // Workspace dir
-        defaultWorkspacePath = Path.of(workingDirectory).resolve(defaultAppWorkspaceName);
-        FILE_WITH_WORKSPACES = Paths.get(workingDirectory, defaultWorkspacesFile); //$NON-NLS-1$
+    protected DBeaverApplication(
+        @NotNull String defaultWorkspaceLocation,
+        @NotNull String defaultAppWorkspaceName,
+        @NotNull String defaultWorkspacesFile
+    ) {
+        super(defaultWorkspaceLocation, defaultAppWorkspaceName);
+        FILE_WITH_WORKSPACES = getGlobalDataPath().resolve(defaultWorkspacesFile);
     }
 
     /**
@@ -213,6 +219,11 @@ public class DBeaverApplication extends DesktopApplicationImpl implements DBPApp
                 e.printStackTrace(System.out);
             }
         }
+        try {
+            setWorkspacePath(RuntimeUtils.getLocalPathFromURL(instanceLoc.getURL()));
+        } catch (IOException e) {
+            log.error("Error settings workspace path", e);
+        }
 
         loadStartupActions(instanceLoc);
 
@@ -229,7 +240,7 @@ public class DBeaverApplication extends DesktopApplicationImpl implements DBPApp
                 try {
                     initializeApplication();
                 } catch (Exception e) {
-                    showMessageBox("Error initializing application", e.getMessage(), SWT.ICON_ERROR);
+            showMessageBox(CoreApplicationMessages.application_initialize_error_title, e.getMessage(), SWT.ICON_ERROR);
                     throw e;
                 }
             });
@@ -279,7 +290,7 @@ public class DBeaverApplication extends DesktopApplicationImpl implements DBPApp
                 e = re.getCause();
             }
             log.debug(e);
-            showMessageBox("Error initializing platform", CommonUtils.getAllExceptionMessages(e), SWT.ICON_ERROR);
+            showMessageBox(CoreApplicationMessages.platform_initialize_error_title, CommonUtils.getAllExceptionMessages(e), SWT.ICON_ERROR);
             return IApplication.EXIT_OK;
         }
 
@@ -296,7 +307,7 @@ public class DBeaverApplication extends DesktopApplicationImpl implements DBPApp
             SWTBrowserRegistry.overrideBrowser();
         }
 
-        if (!isWorkspaceSwitchingAllowed() && !defaultWorkspacePath.equals(defaultHomePath)) {
+        if (!isWorkspaceSwitchingAllowed() && !getWorkspacePath().equals(defaultHomePath)) {
             log.error("Workspace switching is not allowed when participating in the early access program. Exiting "
                 + GeneralUtils.getProductName() + ".");
             return IApplication.EXIT_OK;
@@ -403,7 +414,7 @@ public class DBeaverApplication extends DesktopApplicationImpl implements DBPApp
         if (!CommonUtils.isEmpty(lastWorkspace)) {
             try {
                 Path lwPath = Path.of(lastWorkspace);
-                if (!defaultWorkspacePath.equals(lwPath)) {
+                if (!getWorkspacePath().equals(lwPath)) {
                     final URL selectedWorkspaceURL = lwPath.toUri().toURL();
                     instanceLoc.set(selectedWorkspaceURL, true);
                     return true;
@@ -424,11 +435,6 @@ public class DBeaverApplication extends DesktopApplicationImpl implements DBPApp
     }
 
     @NotNull
-    public Path getDefaultWorkingFolder() {
-        return defaultWorkspacePath;
-    }
-
-    @NotNull
     @Override
     public Class<? extends DBPPlatform> getPlatformClass() {
         return DesktopPlatform.class;
@@ -440,7 +446,7 @@ public class DBeaverApplication extends DesktopApplicationImpl implements DBPApp
     }
 
     public Path getDefaultInstanceLocation() {
-        Path defaultHomePath = defaultWorkspacePath;
+        Path defaultHomePath = getWorkspacePath();
         Location instanceLoc = Platform.getInstanceLocation();
         if (instanceLoc.isSet()) {
             try {
@@ -535,7 +541,7 @@ public class DBeaverApplication extends DesktopApplicationImpl implements DBPApp
     }
 
     private boolean setDefaultWorkspacePath(Location instanceLoc) {
-        Path defaultHomePath = defaultWorkspacePath;
+        Path defaultHomePath = getWorkspacePath();
         try {
             if (!Files.exists(defaultHomePath) || isEmptyFolder(defaultHomePath)) {
                 if (!tryMigrateFromPreviousVersion(defaultHomePath)) {
@@ -558,10 +564,8 @@ public class DBeaverApplication extends DesktopApplicationImpl implements DBPApp
                     } else {
                         // Can't lock specified path
                         int msgResult = showMessageBox(
-                            "DBeaver - Can't lock workspace",
-                            "Can't lock workspace at " + defaultHomePath + ".\n" +
-                                "It seems that you have another DBeaver instance running.\n" +
-                                "You may ignore it and work without lock but it is recommended to shutdown previous instance otherwise you may corrupt workspace data.",
+                            CoreApplicationMessages.workspace_lock_error_title,
+                            NLS.bind(CoreApplicationMessages.workspace_lock_error_message, defaultHomePath),
                             SWT.ICON_WARNING | SWT.IGNORE | SWT.RETRY | SWT.ABORT);
 
                         switch (msgResult) {
@@ -615,7 +619,7 @@ public class DBeaverApplication extends DesktopApplicationImpl implements DBPApp
     }
 
     private void writeWorkspaceInfo() {
-        Path defaultDir = getDefaultWorkingFolder();
+        Path defaultDir = getWorkspacePath();
         Path metadataFolder = defaultDir.resolve(DBPWorkspace.METADATA_FOLDER);
         if (!Files.exists(metadataFolder)) {
             try {
@@ -782,12 +786,34 @@ public class DBeaverApplication extends DesktopApplicationImpl implements DBPApp
     }
 
     public void notifyVersionUpgrade(@NotNull Version currentVersion, @NotNull VersionDescriptor newVersion, boolean showSkip) {
-        VersionUpdateDialog dialog = new VersionUpdateDialog(
-            PlatformUI.getWorkbench().getActiveWorkbenchWindow().getShell(),
-            currentVersion,
-            newVersion,
-            showSkip);
-        dialog.open();
+        UIServiceApplicationVersionDialog service = DBWorkbench.findService(UIServiceApplicationVersionDialog.class);
+        if (service != null) {
+            service.notifyVersionUpgrade(currentVersion, newVersion, showSkip);
+        }
+    }
+
+    /**
+     * Computes a download URL for the latest version of this installation.
+     *
+     * @param version version descriptor with base download URL
+     * @return URL to download latest version or {@code null} if it can't be computed for current platform
+     */
+    @Nullable
+    public URI getLatestVersionDownloadUrl(@NotNull VersionDescriptor version) {
+        var app = ApplicationRegistry.getInstance().getApplication();
+        var url = URI.create(version.getDownloadURL());
+
+        if (RuntimeUtils.isWindows()) {
+            if ("zip".equals(System.getProperty(PROP_DISTRIBUTION_TYPE))) {
+                return url.resolve(app.getId() + "-latest-win32.win32." + Platform.getOSArch() + ".zip");
+            } else {
+                return url.resolve(app.getId() + "-latest-" + Platform.getOSArch() + "-setup.exe");
+            }
+        } else if (RuntimeUtils.isMacOS()) {
+            return url.resolve(app.getId() + "-latest-macos-" + Platform.getOSArch() + ".dmg");
+        } else {
+            return null;
+        }
     }
 
     public void setResetUserPreferencesOnRestart(boolean resetUserPreferencesOnRestart) {

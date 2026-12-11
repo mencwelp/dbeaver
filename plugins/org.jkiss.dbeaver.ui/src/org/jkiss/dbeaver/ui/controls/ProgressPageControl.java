@@ -28,8 +28,7 @@ import org.eclipse.jface.layout.GridDataFactory;
 import org.eclipse.swt.SWT;
 import org.eclipse.swt.events.KeyAdapter;
 import org.eclipse.swt.events.KeyEvent;
-import org.eclipse.swt.events.SelectionAdapter;
-import org.eclipse.swt.events.SelectionEvent;
+import org.eclipse.swt.events.SelectionListener;
 import org.eclipse.swt.graphics.Color;
 import org.eclipse.swt.layout.FillLayout;
 import org.eclipse.swt.layout.GridData;
@@ -235,7 +234,10 @@ public class ProgressPageControl extends ConComposite implements ISearchContextP
 
         searchControlsComposite = new ConComposite(infoGroup);
         searchControlsComposite.setGridLayout(1);
-        searchControlsComposite.setLayoutData(new GridData(GridData.FILL_HORIZONTAL));
+        GridData searchControlsData = new GridData(GridData.FILL_HORIZONTAL);
+        // Reserve the preferred width of search/progress controls when the toolbar wraps.
+        searchControlsData.minimumWidth = SWT.DEFAULT;
+        searchControlsComposite.setLayoutData(searchControlsData);
         searchControlsComposite.setBackgroundMode(SWT.INHERIT_FORCE);
 
         // Placeholder toolbar (need to set initial height of search composite)
@@ -243,10 +245,11 @@ public class ProgressPageControl extends ConComposite implements ISearchContextP
         CSSUtils.markConnectionTypeColor(phToolBar);
 
         defaultToolbarManager = new ToolBarManager(SWT.FLAT | SWT.HORIZONTAL | SWT.RIGHT);
-        customToolbarManager = new ToolBarManager(SWT.FLAT | SWT.HORIZONTAL | SWT.RIGHT);
+        customToolbarManager = new ToolBarManager(SWT.FLAT | SWT.HORIZONTAL | SWT.RIGHT | SWT.WRAP);
 
         hideControls(true);
 
+        UIUtils.installAndUpdateMainFont(infoGroup);
         return infoGroup;
     }
 
@@ -296,14 +299,17 @@ public class ProgressPageControl extends ConComposite implements ISearchContextP
 
                 // Recreate custom controls
                 UIUtils.disposeChildControls(customControlsComposite);
+                customControlsComposite.setLayoutData(new GridData(GridData.HORIZONTAL_ALIGN_END));
 
                 customToolbarManager.removeAll();
                 fillCustomActions(customToolbarManager);
                 if (!customToolbarManager.isEmpty()) {
+                    // Both the toolbar and its container must shrink for SWT to calculate the wrapped height.
+                    customControlsComposite.setLayoutData(GridDataFactory.fillDefaults().grab(true, false).create());
                     ToolBar toolbar = customToolbarManager.createControl(customControlsComposite);
                     CSSUtils.markConnectionTypeColor(toolbar);
                     toolbar.setFont(BaseThemeSettings.instance.baseFont);
-                    toolbar.setLayoutData(new GridData(GridData.FILL_HORIZONTAL | GridData.HORIZONTAL_ALIGN_END));
+                    toolbar.setLayoutData(GridDataFactory.fillDefaults().grab(true, false).create());
                     populateCustomActions(customToolbarManager);
                     UIUtils.populateToolItemCommandIds(customToolbarManager);
                 }
@@ -346,9 +352,7 @@ public class ProgressPageControl extends ConComposite implements ISearchContextP
         final ToolItem stopButton = new ToolItem(progressTools, SWT.PUSH);
         stopButton.setImage(UIUtils.getShardImage(ISharedImages.IMG_ELCL_STOP));
         stopButton.setToolTipText(UIMessages.controls_progress_page_progress_bar_cancel_tooltip);
-        stopButton.addSelectionListener(new SelectionAdapter() {
-            @Override
-            public void widgetSelected(SelectionEvent e) {
+        stopButton.addSelectionListener(SelectionListener.widgetSelectedAdapter(e -> {
                 // Cancel current job
                 if (cancelProgress()) {
                     if (!stopButton.isDisposed()) {
@@ -356,8 +360,7 @@ public class ProgressPageControl extends ConComposite implements ISearchContextP
                         stopButton.setImage(UIUtils.getShardImage(ISharedImages.IMG_ELCL_STOP_DISABLED));
                     }
                 }
-            }
-        });
+            }));
         searchControlsComposite.getParent().layout();
     }
 
@@ -495,7 +498,7 @@ public class ProgressPageControl extends ConComposite implements ISearchContextP
     }
 
     @Override
-    public boolean performSearch(SearchType searchType) {
+    public boolean performSearch(@NotNull SearchType searchType) {
         return performSearch(searchType, true);
     }
 
@@ -511,7 +514,7 @@ public class ProgressPageControl extends ConComposite implements ISearchContextP
         if (searchType == SearchType.NONE && isSetFocusToSearchText) {
             getProgressControl().searchText.setFocus();
         }
-        if (!CommonUtils.isEmpty(getProgressControl().curSearchText)) {
+        if (!CommonUtils.isEmpty(getProgressControl().curSearchText) && getSearchRunner() != null) {
             int options = 0;
             if (searchType == SearchType.PREVIOUS) {
                 options |= ISearchExecutor.SEARCH_PREVIOUS;
@@ -566,7 +569,7 @@ public class ProgressPageControl extends ConComposite implements ISearchContextP
         final int totalWork;
         int progress;
 
-        private TaskInfo(String name, int totalWork) {
+        private TaskInfo(@NotNull String name, int totalWork) {
             this.name = name;
             this.totalWork = totalWork;
         }
@@ -622,6 +625,7 @@ public class ProgressPageControl extends ConComposite implements ISearchContextP
             };
         }
 
+        @Nullable
         private TaskInfo getCurTaskInfo() {
             for (int i = tasksRunning.size() - 1; i >= 0; i--) {
                 if (tasksRunning.get(i).totalWork > 1) {
@@ -678,7 +682,5 @@ public class ProgressPageControl extends ConComposite implements ISearchContextP
                 getProgressControl().hideControls(true);
             }
         }
-
     }
-
 }

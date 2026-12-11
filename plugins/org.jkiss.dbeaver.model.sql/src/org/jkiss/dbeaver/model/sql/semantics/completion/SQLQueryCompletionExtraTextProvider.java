@@ -1,6 +1,6 @@
 /*
  * DBeaver - Universal Database Manager
- * Copyright (C) 2010-2025 DBeaver Corp and others
+ * Copyright (C) 2010-2026 DBeaver Corp and others
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -68,6 +68,13 @@ public class SQLQueryCompletionExtraTextProvider implements SQLQueryCompletionIt
 
     @NotNull
     @Override
+    public String visitGlobalPseudoColumn(@NotNull SQLGlobalPseudoColumnCompletionItem pseudoColumn) {
+        String typeName = this.prepareTypeNameString(pseudoColumn.columnInfo.type);
+        return typeName == null ? " - Global pseudo-column" : (" : " + typeName);
+    }
+
+    @NotNull
+    @Override
     public String visitTableName(@NotNull SQLTableNameCompletionItem tableName) {
         String tail;
         if (tableName.isRelated || tableName.isUsed) {
@@ -123,6 +130,20 @@ public class SQLQueryCompletionExtraTextProvider implements SQLQueryCompletionIt
     @Nullable
     @Override
     public String  visitSpecialText(@NotNull SQLSpecialTextCompletionItem specialText) {
-        return " - Special substitution";
+        return specialText.kind == SQLQueryCompletionItemKind.TYPE
+            ? " - " + specialText.description : " - Special substitution";
+    }
+
+    @Nullable
+    public String visitScriptVariable(@NotNull SQLScriptVariableCompletionItem scriptVariable) {
+        String typeName = prepareTypeNameString(scriptVariable.variableDefinition.type());
+        return typeName == null ? " - SQL Script variable" : (" : " + typeName);
+    }
+
+    @Nullable
+    @Override
+    public String visitLocalVariable(@NotNull SQLLocalVariableCompletionItem localVariable) {
+        String typeName = prepareTypeNameString(localVariable.binding.type());
+        return typeName == null ? " - Local variable" : " : " + typeName;
     }
 }

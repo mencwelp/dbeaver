@@ -34,6 +34,7 @@ import org.jkiss.dbeaver.model.runtime.DBRProgressMonitor;
 import org.jkiss.dbeaver.model.runtime.DBRRunnableWithProgress;
 import org.jkiss.dbeaver.model.struct.DBSObject;
 import org.jkiss.dbeaver.model.struct.DBSObjectContainer;
+import org.jkiss.dbeaver.model.struct.DBSObjectDDLFilter;
 import org.jkiss.dbeaver.model.struct.cache.DBSCompositeCache;
 import org.jkiss.dbeaver.model.struct.cache.DBSObjectCache;
 import org.jkiss.dbeaver.runtime.DBWorkbench;
@@ -123,9 +124,9 @@ public abstract class SQLObjectEditor<OBJECT_TYPE extends DBSObject, CONTAINER_T
             // Process additional actions
             // Any additional action may add another action in options
             Object additionalAction = options.remove(OPTION_ADDITIONAL_ACTION);
-            if (additionalAction instanceof DBRRunnableWithProgress) {
+            if (additionalAction instanceof DBRRunnableWithProgress runnableWithProgress) {
                 try {
-                    ((DBRRunnableWithProgress) additionalAction).run(monitor);
+                    runnableWithProgress.run(monitor);
                 } catch (InvocationTargetException e) {
                     throw new DBException("Error processing additional create action", e.getTargetException());
                 } catch (InterruptedException e) {
@@ -471,6 +472,10 @@ public abstract class SQLObjectEditor<OBJECT_TYPE extends DBSObject, CONTAINER_T
             @NotNull DBCExecutionContext executionContext,
             @NotNull Map<String, Object> options
         ) throws DBException {
+            Object filter = options.get(DBPScriptObject.OPTION_DDL_OBJECT_FILTER);
+            if (filter instanceof DBSObjectDDLFilter ddlFilter && !ddlFilter.includeObject(monitor, getObject())) {
+                return new DBEPersistAction[0];
+            }
             List<DBEPersistAction> actions = new ArrayList<>();
             addObjectCreateActions(monitor, executionContext, actions, this, options);
             addObjectExtraActions(monitor, executionContext, actions, this, options);

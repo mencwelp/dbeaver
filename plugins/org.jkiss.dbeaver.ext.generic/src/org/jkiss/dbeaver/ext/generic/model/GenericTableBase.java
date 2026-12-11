@@ -1,6 +1,6 @@
 /*
  * DBeaver - Universal Database Manager
- * Copyright (C) 2010-2025 DBeaver Corp and others
+ * Copyright (C) 2010-2026 DBeaver Corp and others
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -40,6 +40,7 @@ import org.jkiss.dbeaver.model.meta.PropertyLength;
 import org.jkiss.dbeaver.model.runtime.DBRProgressMonitor;
 import org.jkiss.dbeaver.model.runtime.VoidProgressMonitor;
 import org.jkiss.dbeaver.model.struct.DBSDataContainer;
+import org.jkiss.dbeaver.model.struct.DBSDescriptionEditable;
 import org.jkiss.dbeaver.model.struct.DBSEntityConstraintType;
 import org.jkiss.dbeaver.model.struct.DBSObject;
 import org.jkiss.dbeaver.model.struct.cache.DBSObjectCache;
@@ -55,7 +56,7 @@ import java.util.*;
 /**
  * Generic table
  */
-public abstract class GenericTableBase extends JDBCTable<GenericDataSource, GenericStructContainer> implements DBPRefreshableObject, DBPSystemObject, DBPScriptObject {
+public abstract class GenericTableBase extends JDBCTable<GenericDataSource, GenericStructContainer> implements DBPRefreshableObject, DBPSystemObject, DBPScriptObject, DBSDescriptionEditable {
     private static final Log log = Log.getLog(GenericTableBase.class);
 
     private String tableType;
@@ -306,7 +307,8 @@ public abstract class GenericTableBase extends JDBCTable<GenericDataSource, Gene
         return description;
     }
 
-    public void setDescription(String description) {
+    @Override
+    public void setDescription(@Nullable String description) {
         this.description = description;
     }
 
@@ -512,6 +514,15 @@ public abstract class GenericTableBase extends JDBCTable<GenericDataSource, Gene
         }
     }
 
+    /**
+     * Returns the table name to pass to JDBC {@code getExportedKeys}. Drivers that
+     * ignore the separate schema argument can override this for qualified names.
+     */
+    @NotNull
+    protected String getExportedKeyTableName() {
+        return getName();
+    }
+
     public List<ForeignKeyInfo> loadReferenceInfoList(@NotNull JDBCSession session, GenericMetaObject fkObject) throws SQLException {
         final List<ForeignKeyInfo> fkInfos = new ArrayList<>();
         JDBCDatabaseMetaData metaData = session.getMetaData();
@@ -519,7 +530,7 @@ public abstract class GenericTableBase extends JDBCTable<GenericDataSource, Gene
         try (JDBCResultSet dbResult = metaData.getExportedKeys(
             getCatalog() == null ? null : getCatalog().getName(),
             getSchema() == null ? null : getSchema().getName(),
-            getName())) {
+            getExportedKeyTableName())) {
             while (dbResult.next()) {
                 ForeignKeyInfo fkInfo = new ForeignKeyInfo();
                 fkInfo.fetchColumnsInfo(fkObject, dbResult);

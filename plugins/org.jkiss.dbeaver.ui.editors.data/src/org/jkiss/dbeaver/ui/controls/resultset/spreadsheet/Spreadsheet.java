@@ -74,21 +74,35 @@ public class Spreadsheet extends LightGrid implements Listener {
     private final IGridContentProvider contentProvider;
     @NotNull
     private final IGridLabelProvider labelProvider;
-    @Nullable
+    @NotNull
     private final IGridController gridController;
 
     private boolean accessibilityEnabled;
-    private Clipboard clipboard;
+    private final Clipboard clipboard;
 
     public Spreadsheet(
-        @NotNull final Composite parent,
+        @NotNull Composite parent,
         final int style,
-        @NotNull final IWorkbenchPartSite site,
-        @NotNull final SpreadsheetPresentation presentation,
-        @NotNull final IGridContentProvider contentProvider,
-        @NotNull final IGridLabelProvider labelProvider,
-        @Nullable final IGridController gridController) {
-        super(parent, style);
+        @NotNull IWorkbenchPartSite site,
+        @NotNull SpreadsheetPresentation presentation,
+        @NotNull IGridContentProvider contentProvider,
+        @NotNull IGridLabelProvider labelProvider,
+        @NotNull IGridController gridController
+    ) {
+        this(parent, style, site, presentation, contentProvider, labelProvider, gridController, null);
+    }
+
+    Spreadsheet(
+        @NotNull Composite parent,
+        int style,
+        @NotNull IWorkbenchPartSite site,
+        @NotNull SpreadsheetPresentation presentation,
+        @NotNull IGridContentProvider contentProvider,
+        @NotNull IGridLabelProvider labelProvider,
+        @NotNull IGridController gridController,
+        @Nullable Slider verticalSlider
+    ) {
+        super(parent, style, verticalSlider);
         GridLayout layout = new GridLayout(1, true);
         layout.numColumns = 1;
         layout.makeColumnsEqualWidth = false;
@@ -128,13 +142,11 @@ public class Spreadsheet extends LightGrid implements Listener {
         hookContextMenu();
         hookAccessibility();
 
-       {
-            super.addDisposeListener(e -> {
-                if (clipboard != null && !clipboard.isDisposed()) {
-                    clipboard.dispose();
-                }
-            });
-        }
+        super.addDisposeListener(e -> {
+            if (!clipboard.isDisposed()) {
+                clipboard.dispose();
+            }
+        });
     }
 
     @NotNull
@@ -176,6 +188,9 @@ public class Spreadsheet extends LightGrid implements Listener {
         if (xOffset == 0 && yOffset == 0) {
             return false;
         }
+        if (getColumnCount() == 0) {
+            setDefaultFocusRow();
+        }
         GridPos curPos = getCursorPosition();
         if (curPos == null) {
             return false;
@@ -207,8 +222,17 @@ public class Spreadsheet extends LightGrid implements Listener {
         GridCell newCell = posToCell(newPos);
         if (newCell != null) {
             setCursor(newCell, keepSelection, true, true);
+        } else if (getColumnCount() == 0 && newPos.row >= 0) {
+            setRowCursor(newPos.row);
         }
         return true;
+    }
+
+    void setRowCursor(int row) {
+        super.setFocusItem(row);
+        super.showItem(row);
+        super.redraw();
+        notifyListeners(SWT.Selection, new Event());
     }
 
     void setCursor(@NotNull GridCell cell, boolean keepSelection, boolean showColumn, boolean notify) {
@@ -252,10 +276,31 @@ public class Spreadsheet extends LightGrid implements Listener {
     }
 
     @Override
-    public void handleEvent(final Event event) {
+    public void handleEvent(@NotNull final Event event) {
         switch (event.type) {
 //            case SWT.KeyUp:
             case SWT.KeyDown:
+                if (getColumnCount() == 0 && getItemCount() > 0) {
+                    boolean moved = switch (event.keyCode) {
+                        case SWT.ARROW_UP -> shiftCursor(0, -1, false);
+                        case SWT.ARROW_DOWN -> shiftCursor(0, 1, false);
+                        case SWT.PAGE_UP -> shiftCursor(0, -getMaxVisibleRows(), false);
+                        case SWT.PAGE_DOWN -> shiftCursor(0, getMaxVisibleRows(), false);
+                        case SWT.HOME -> {
+                            setRowCursor(0);
+                            yield true;
+                        }
+                        case SWT.END -> {
+                            setRowCursor(getItemCount() - 1);
+                            yield true;
+                        }
+                        default -> false;
+                    };
+                    if (moved) {
+                        event.doit = false;
+                        return;
+                    }
+                }
                 boolean ctrlPressed = ((event.stateMask & SWT.CTRL) != 0);
 
                 if (!ctrlPressed &&
@@ -278,10 +323,10 @@ public class Spreadsheet extends LightGrid implements Listener {
                             // We used to forward key even to control but it worked poorly.
                             // So let's just insert first letter (it will remove old value which must be selected for inline controls)
                             String strValue = String.valueOf(event.character);
-                            if (editorControl instanceof Text) {
-                                ((Text) editorControl).insert(strValue);
-                            } else if (editorControl instanceof StyledText) {
-                                ((StyledText) editorControl).insert(strValue);
+                            if (editorControl instanceof Text text) {
+                                text.insert(strValue);
+                            } else if (editorControl instanceof StyledText styledText) {
+                                styledText.insert(strValue);
                             }
 /*
                             // Set editor value
@@ -399,10 +444,10 @@ public class Spreadsheet extends LightGrid implements Listener {
     }
 
     @Override
-    protected void paintTopLeftCellCustom(GC gc, int y) {
+    protected void paintTopLeftCellCustom(@NotNull GC gc, int x, int y) {
         if (presentation.getController().isRecordMode() && getColumnCount() > 1) {
             Image searchIcon = DBeaverIcons.getImage(UIIcon.SEARCH);
-            gc.drawImage(searchIcon, 3, y + 3);
+            gc.drawImage(searchIcon, x + 3, y + 3);
         }
     }
 
@@ -456,9 +501,9 @@ public class Spreadsheet extends LightGrid implements Listener {
         });
         menuMgr.setRemoveAllWhenShown(true);
         super.setMenu(menu);
-        if (site instanceof IEditorSite) {
+        if (site instanceof IEditorSite editorSite) {
             // Exclude editor input contributions from context menu
-            ((IEditorSite) site).registerContextMenu("spreadsheet_menu", menuMgr, presentation, false);
+            editorSite.registerContextMenu(AbstractPresentation.RESULT_SET_PRESENTATION_CONTEXT_MENU, menuMgr, presentation, false);
         } else {
             site.registerContextMenu(menuMgr, presentation);
         }
@@ -509,14 +554,15 @@ public class Spreadsheet extends LightGrid implements Listener {
         return labelProvider;
     }
 
+    @NotNull
     @Override
     public IGridController getGridController() {
         return gridController;
     }
 
     public void redrawGrid() {
-        Rectangle bounds = super.getBounds();
-        super.redraw(bounds.x, bounds.y, bounds.width, bounds.height, true);
+        Rectangle clientArea = getClientArea();
+        super.redraw(clientArea.x, clientArea.y, clientArea.width, clientArea.height, true);
     }
 
     public boolean isRowVisible(int rowNum) {
@@ -547,6 +593,9 @@ public class Spreadsheet extends LightGrid implements Listener {
 
     public void packColumns(boolean fitValue) {
         refreshData(true, false, fitValue);
+        if (!fitValue) {
+            expandColumnsToFit();
+        }
     }
 
     private void hookAccessibility() {

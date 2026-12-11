@@ -1,6 +1,6 @@
 /*
  * DBeaver - Universal Database Manager
- * Copyright (C) 2010-2025 DBeaver Corp and others
+ * Copyright (C) 2010-2026 DBeaver Corp and others
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -25,12 +25,11 @@ import org.jkiss.dbeaver.model.sql.SQLDialect;
 import org.jkiss.dbeaver.model.sql.SQLSyntaxManager;
 import org.jkiss.dbeaver.model.sql.format.SQLFormatterConfiguration;
 import org.jkiss.junit.DBeaverUnitTest;
-import org.junit.Before;
-import org.junit.Test;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.mockito.Mock;
 import org.mockito.Mockito;
-
-import static org.junit.Assert.assertEquals;
 
 public class SQLFormatterTokenizedTest extends DBeaverUnitTest {
 
@@ -49,7 +48,7 @@ public class SQLFormatterTokenizedTest extends DBeaverUnitTest {
         return formatter.format(sql, configuration);
     }
 
-    @Before
+    @BeforeEach
     public void init() throws Exception {
         Mockito.when(configuration.getSyntaxManager()).thenReturn(syntaxManager);
         String[] delimiters = new String[]{";"};
@@ -77,7 +76,7 @@ public class SQLFormatterTokenizedTest extends DBeaverUnitTest {
 
         //then
 
-        assertEquals(expectedString, formattedString);
+        Assertions.assertEquals(expectedString, formattedString);
     }
 
     @Test
@@ -90,7 +89,7 @@ public class SQLFormatterTokenizedTest extends DBeaverUnitTest {
         String format = format(inputString);
 
         //then
-        assertEquals(expectedString, format);
+        Assertions.assertEquals(expectedString, format);
     }
 
     @Test
@@ -103,7 +102,7 @@ public class SQLFormatterTokenizedTest extends DBeaverUnitTest {
         String formattedString = format(inputString);
 
         //then
-        assertEquals(expectedString, formattedString);
+        Assertions.assertEquals(expectedString, formattedString);
     }
 
     @Test
@@ -116,7 +115,7 @@ public class SQLFormatterTokenizedTest extends DBeaverUnitTest {
         String formattedString = format(inputString);
 
         //then
-        assertEquals(expectedString, formattedString);
+        Assertions.assertEquals(expectedString, formattedString);
     }
 
     @Test
@@ -129,7 +128,35 @@ public class SQLFormatterTokenizedTest extends DBeaverUnitTest {
         String formattedString = format(inputString);
 
         //then
-        assertEquals(expectedString, formattedString);
+        Assertions.assertEquals(expectedString, formattedString);
+    }
+
+    @Test
+    public void shouldNotTreatNextLineAsPartOfEmptyComment() {
+        //given
+        String expectedString = "--" + lineBreak + "SELECT" + lineBreak + "\t*" + lineBreak + "FROM" + lineBreak + "\tmytable;";
+        String inputString = "--" + lineBreak + "select * from mytable;";
+
+        //when
+        String formattedString = format(inputString);
+
+        //then
+        Assertions.assertEquals(expectedString, formattedString);
+    }
+
+    @Test
+    public void shouldEndCommentAtAnyLineSeparator() {
+        for (String separator : new String[]{"\n", "\r\n"}) {
+            //given
+            String inputString = "-- test" + separator + "select * from mytable;";
+
+            //when
+            String formattedString = format(inputString);
+
+            //then
+            Assertions.assertTrue(formattedString.startsWith("-- test"), formattedString);
+            Assertions.assertTrue(formattedString.endsWith("SELECT" + lineBreak + "\t*" + lineBreak + "FROM" + lineBreak + "\tmytable;"), formattedString);
+        }
     }
 
     @Test
@@ -145,9 +172,8 @@ public class SQLFormatterTokenizedTest extends DBeaverUnitTest {
         String formattedString = format(inputString);
 
         //then
-        assertEquals(expectedString, formattedString);
+        Assertions.assertEquals(expectedString, formattedString);
     }
-
 
     @Test
     public void shouldAddIndentForName() {
@@ -162,7 +188,7 @@ public class SQLFormatterTokenizedTest extends DBeaverUnitTest {
         String formattedString = format(inputString);
 
         //then
-        assertEquals(expectedString, formattedString);
+        Assertions.assertEquals(expectedString, formattedString);
     }
 
     @Test
@@ -177,7 +203,7 @@ public class SQLFormatterTokenizedTest extends DBeaverUnitTest {
         String formattedString = format(inputString);
 
         //then
-        assertEquals(expectedString, formattedString);
+        Assertions.assertEquals(expectedString, formattedString);
     }
 
     @Test
@@ -198,7 +224,25 @@ public class SQLFormatterTokenizedTest extends DBeaverUnitTest {
         String formattedString = format(inputString);
 
         //then
-        assertEquals(expectedString, formattedString);
+        Assertions.assertEquals(expectedString, formattedString);
+    }
+
+    @Test
+    public void shouldKeepTableConstraintColumnsOnTheSameLine() {
+        String inputString = "CREATE TABLE Persons (PersonID int, LastName varchar(255), " +
+            "CONSTRAINT PersonPK PRIMARY KEY (PersonID, LastName), UNIQUE (PersonID, LastName), " +
+            "FOREIGN KEY (PersonID, LastName) REFERENCES Parent (PersonID, LastName));";
+        String expectedString = "CREATE TABLE Persons (" + lineBreak +
+            "\tPersonID int," + lineBreak +
+            "\tLastName varchar(255)," + lineBreak +
+            "\tCONSTRAINT PersonPK PRIMARY KEY (PersonID, LastName)," + lineBreak +
+            "\tUNIQUE (PersonID, LastName)," + lineBreak +
+            "\tFOREIGN KEY (PersonID, LastName) REFERENCES Parent (PersonID, LastName)" + lineBreak +
+            ");";
+
+        Mockito.when(preferenceStore.getBoolean(Mockito.eq(ModelPreferences.SQL_FORMAT_BREAK_BEFORE_CLOSE_BRACKET))).thenReturn(true);
+
+        Assertions.assertEquals(expectedString, format(inputString));
     }
 
     @Test
@@ -216,7 +260,7 @@ public class SQLFormatterTokenizedTest extends DBeaverUnitTest {
         String formattedString = format(inputString);
 
         //then
-        assertEquals(expectedString, formattedString);
+        Assertions.assertEquals(expectedString, formattedString);
     }
 
     @Test
@@ -233,7 +277,7 @@ public class SQLFormatterTokenizedTest extends DBeaverUnitTest {
         String formattedString = format(inputString);
 
         //then
-        assertEquals(expectedString, formattedString);
+        Assertions.assertEquals(expectedString, formattedString);
     }
 
     @Test
@@ -264,7 +308,7 @@ public class SQLFormatterTokenizedTest extends DBeaverUnitTest {
         String formattedString = format(inputString);
 
         //then
-        assertEquals(expectedString, formattedString);
+        Assertions.assertEquals(expectedString, formattedString);
     }
 
     @Test
@@ -287,9 +331,8 @@ public class SQLFormatterTokenizedTest extends DBeaverUnitTest {
         String formattedString = format(inputString);
 
         //then
-        assertEquals(expectedString, formattedString);
+        Assertions.assertEquals(expectedString, formattedString);
     }
-
 
     private String getExpectedStringWithLineBreakBeforeBraces() {
         StringBuilder sb = new StringBuilder();
@@ -303,7 +346,6 @@ public class SQLFormatterTokenizedTest extends DBeaverUnitTest {
                 .append("FROM").append(lineBreak).append("\tdual");
         return sb.toString();
     }
-
 
     private String getExpectedString() {
         StringBuilder sb = new StringBuilder();
@@ -370,10 +412,10 @@ public class SQLFormatterTokenizedTest extends DBeaverUnitTest {
             "\t*" + lineBreak + //$NON-NLS-1$
             SQLConstants.KEYWORD_FROM + lineBreak +
             "\tAlbum a;"; //$NON-NLS-1$
-        assertEquals(
-            "SQLFormatterTokenized does not properly format query with SELECT* (no space between keyword and asterisk)",
+        Assertions.assertEquals(
             expected,
-            format(sql)
+            format(sql),
+            "SQLFormatterTokenized does not properly format query with SELECT* (no space between keyword and asterisk)"
         );
 
         sql = "SELECT* FROM Album a UNION ALL SELECT* FROM Album a;"; //$NON-NLS-1$
@@ -386,10 +428,10 @@ public class SQLFormatterTokenizedTest extends DBeaverUnitTest {
             "\t*" + lineBreak + //$NON-NLS-1$
             SQLConstants.KEYWORD_FROM + lineBreak +
             "\tAlbum a;";
-        assertEquals(
-            "SQLFormatterTokenized does not properly format query with multiple SELECT* (no space between keyword and asterisk)",
+        Assertions.assertEquals(
             expected,
-            format(sql)
+            format(sql),
+            "SQLFormatterTokenized does not properly format query with multiple SELECT* (no space between keyword and asterisk)"
         );
     }
 
@@ -405,7 +447,7 @@ public class SQLFormatterTokenizedTest extends DBeaverUnitTest {
             "\t'z' AS z" + lineBreak + //$NON-NLS-1$
             SQLConstants.KEYWORD_FROM + lineBreak + //$NON-NLS-1$
             "\tdual;"; //$NON-NLS-1$
-        assertEquals("SQLFormatterTokenized does not properly format query with a comment between SELECT and FROM", expected, format(sql));
+        Assertions.assertEquals(expected, format(sql), "SQLFormatterTokenized does not properly format query with a comment between SELECT and FROM");
 
         sql = "SELECT 'x' AS X FROM dual" + lineBreak + //$NON-NLS-1$
             "--comment" + lineBreak + //$NON-NLS-1$
@@ -417,7 +459,7 @@ public class SQLFormatterTokenizedTest extends DBeaverUnitTest {
             "\t--comment" + lineBreak + //$NON-NLS-1$
             SQLConstants.KEYWORD_WHERE + lineBreak + //$NON-NLS-1$
             "\t1 = 1;"; //$NON-NLS-1$
-        assertEquals("SQLFormatterTokenized does not properly format query with a comment between FROM and WHERE", expected, format(sql));
+        Assertions.assertEquals(expected, format(sql), "SQLFormatterTokenized does not properly format query with a comment between FROM and WHERE");
 
         sql = SQLConstants.KEYWORD_SELECT + lineBreak + "\t--comment" + lineBreak + "a, b FROM a ;";
         expected = SQLConstants.KEYWORD_SELECT + lineBreak +
@@ -426,17 +468,17 @@ public class SQLFormatterTokenizedTest extends DBeaverUnitTest {
             "\tb" + lineBreak +
             SQLConstants.KEYWORD_FROM + lineBreak +
             "\ta ;";
-        assertEquals(
-            "SQLFormatterTokenized does not properly format query with a comment right before [NAME] without indent before the name",
+        Assertions.assertEquals(
             expected,
-            format(sql)
+            format(sql),
+            "SQLFormatterTokenized does not properly format query with a comment right before [NAME] without indent before the name"
         );
 
         sql = SQLConstants.KEYWORD_SELECT + lineBreak + "\t--comment" + lineBreak + "\t\ta, b FROM a ;";
-        assertEquals(
-            "SQLFormatterTokenized does not properly format query with a comment right before [NAME] with 2 indents before the name",
+        Assertions.assertEquals(
             expected,
-            format(sql)
+            format(sql),
+            "SQLFormatterTokenized does not properly format query with a comment right before [NAME] with 2 indents before the name"
         );
     }
 
@@ -460,7 +502,7 @@ public class SQLFormatterTokenizedTest extends DBeaverUnitTest {
         String formattedString = format(inputString);
 
         //then
-        assertEquals(expectedString, formattedString);
+        Assertions.assertEquals(expectedString, formattedString);
     }
 
     @Test
@@ -483,7 +525,7 @@ public class SQLFormatterTokenizedTest extends DBeaverUnitTest {
         String formattedString = format(inputString);
 
         //then
-        assertEquals(expString, formattedString);
+        Assertions.assertEquals(expString, formattedString);
     }
 
     @Test
@@ -505,7 +547,7 @@ public class SQLFormatterTokenizedTest extends DBeaverUnitTest {
         String formattedString = format(inputString);
 
         //then
-        assertEquals(expString, formattedString);
+        Assertions.assertEquals(expString, formattedString);
     }
 
     @Test
@@ -524,7 +566,7 @@ public class SQLFormatterTokenizedTest extends DBeaverUnitTest {
         String formattedString = format(inputString);
 
         //then
-        assertEquals(expString, formattedString);
+        Assertions.assertEquals(expString, formattedString);
     }
 
     @Test
@@ -550,7 +592,7 @@ public class SQLFormatterTokenizedTest extends DBeaverUnitTest {
         String formattedString = format(inputString);
 
         //then
-        assertEquals(expString, formattedString);
+        Assertions.assertEquals(expString, formattedString);
     }
 
     @Test
@@ -562,6 +604,51 @@ public class SQLFormatterTokenizedTest extends DBeaverUnitTest {
         String formattedString = format(inputString);
 
         //then
-        assertEquals(inputString, formattedString);
+        Assertions.assertEquals(inputString, formattedString);
+    }
+
+    @Test
+    public void shouldPreservePostgresAtQuestionOperator() {
+        //given
+        String inputString = "SELECT * FROM t WHERE c @? CAST('$.x' AS JSONPATH)"; //$NON-NLS-1$
+
+        //when
+        String formattedString = format(inputString);
+
+        //then
+        Assertions.assertTrue(formattedString.contains("c @? CAST"), //$NON-NLS-1$
+            "SQLFormatterTokenized must keep PostgreSQL @? operator intact, got: " + formattedString);
+        Assertions.assertFalse(formattedString.contains("@ ?"), //$NON-NLS-1$
+            "SQLFormatterTokenized must not split @? into @ ?, got: " + formattedString);
+    }
+
+    @Test
+    public void shouldKeepAtVariablesIntact() {
+        //given
+        String inputString = "SELECT @myvar FROM mytable"; //$NON-NLS-1$
+
+        //when
+        String formattedString = format(inputString);
+
+        //then
+        Assertions.assertTrue(formattedString.contains("@myvar"), //$NON-NLS-1$
+            "SQLFormatterTokenized must keep @var variables intact, got: " + formattedString);
+        Assertions.assertFalse(formattedString.contains("@ myvar"), //$NON-NLS-1$
+            "SQLFormatterTokenized must not split @var into @ myvar, got: " + formattedString);
+    }
+
+    @Test
+    public void shouldPreserveAtQuestionOperatorTouchingLeftOperand() {
+        //given
+        String inputString = "SELECT * FROM t WHERE c@?'$.x'"; //$NON-NLS-1$
+
+        //when
+        String formattedString = format(inputString);
+
+        //then
+        Assertions.assertTrue(formattedString.contains("c @?"), //$NON-NLS-1$
+            "SQLFormatterTokenized must keep @? intact without left whitespace, got: " + formattedString);
+        Assertions.assertFalse(formattedString.contains("@ ?"), //$NON-NLS-1$
+            "SQLFormatterTokenized must not split @? into @ ?, got: " + formattedString);
     }
 }

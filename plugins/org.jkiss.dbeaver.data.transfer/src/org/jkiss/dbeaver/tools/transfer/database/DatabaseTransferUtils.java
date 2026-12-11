@@ -1,6 +1,6 @@
 /*
  * DBeaver - Universal Database Manager
- * Copyright (C) 2010-2025 DBeaver Corp and others
+ * Copyright (C) 2010-2026 DBeaver Corp and others
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -37,6 +37,7 @@ import org.jkiss.dbeaver.model.struct.*;
 import org.jkiss.dbeaver.model.struct.rdb.DBSCatalog;
 import org.jkiss.dbeaver.model.struct.rdb.DBSSchema;
 import org.jkiss.dbeaver.runtime.DBWorkbench;
+import org.jkiss.dbeaver.tools.transfer.internal.DTMessages;
 import org.jkiss.dbeaver.runtime.properties.ObjectPropertyDescriptor;
 import org.jkiss.dbeaver.runtime.properties.PropertySourceEditable;
 import org.jkiss.dbeaver.tools.transfer.internal.DTActivator;
@@ -67,13 +68,17 @@ public class DatabaseTransferUtils {
         monitor.subTask("Refresh database model");
         DBSObjectContainer container = consumerSettings.getContainer();
         DBNModel navigatorModel = DBNUtils.getNavigatorModel(container);
+
+        boolean refreshed = false;
         if (navigatorModel != null) {
             var containerNode = navigatorModel.getNodeByObject(monitor, container, false);
             if (containerNode != null) {
                 containerNode.refreshNode(monitor, containerMapping);
+                refreshed = true;
             }
-        } else if (container instanceof DBPRefreshableObject) {
-            ((DBPRefreshableObject) container).refreshObject(monitor);
+        }
+        if (!refreshed && container instanceof DBPRefreshableObject refreshableObject) {
+            refreshableObject.refreshObject(monitor);
         }
         refreshDatabaseMappings(monitor, consumerSettings, containerMapping, false);
     }
@@ -111,16 +116,22 @@ public class DatabaseTransferUtils {
             if (updateMappingTarget || force) {
                 monitor.subTask("Refresh database mappings");
 
-                DBSObject newTarget = container.getChild(monitor, DBUtils.getUnQuotedIdentifier(container.getDataSource(), containerMapping.getTargetName()));
+                // A resolved target always holds a raw database name; otherwise the stored name is encoded.
+                DatabaseMappingType mappingType = containerMapping.getMappingType();
+                boolean storedNameIsRaw = (mappingType == DatabaseMappingType.existing
+                    || mappingType == DatabaseMappingType.recreate)
+                    && containerMapping.getTarget() != null;
+                DBSObject newTarget = findChildByStoredName(
+                    container,
+                    monitor,
+                    containerMapping.getTargetName(),
+                    storedNameIsRaw);
                 if (newTarget == null) {
                     throw new DBCException("New table " + containerMapping.getTargetName() + " not found in container " + DBUtils.getObjectFullName(container, DBPEvaluationContext.UI));
                 } else if (!(newTarget instanceof DBSDataManipulator)) {
                     throw new DBCException("New table " + DBUtils.getObjectFullName(newTarget, DBPEvaluationContext.UI) + " doesn't support data manipulation");
                 }
-                containerMapping.setTarget((DBSDataManipulator) newTarget);
-                if (containerMapping.getMappingType() == DatabaseMappingType.create) {
-                    containerMapping.setMappingType(DatabaseMappingType.existing);
-                }
+                setMappingTarget(containerMapping, (DBSDataManipulator) newTarget);
             }
 
             if (updateMappingAttributes || force) {
@@ -134,6 +145,52 @@ public class DatabaseTransferUtils {
                 }
             }
         }
+    }
+
+    static void setMappingTarget(
+        @NotNull DatabaseMappingContainer containerMapping,
+        @NotNull DBSDataManipulator target
+    ) {
+        containerMapping.setTarget(target);
+        if (containerMapping.getMappingType() == DatabaseMappingType.create) {
+            containerMapping.setMappingType(DatabaseMappingType.existing);
+        }
+    }
+
+    /**
+     * Finds a container child by a name stored in task settings or derived from a source name.
+     * Raw database names may literally start and end with the dialect quote delimiter, so they are
+     * resolved first and the unquoted form is used only as a fallback for non-manipulator matches.
+     * SQL-encoded names (auto-generated target names) are decoded before lookup and never fall back
+     * to the encoded form, which may denote an unrelated literal-quoted table.
+     *
+     * @param storedNameIsRaw true for a raw database name, false for a SQL-encoded name
+     */
+    @Nullable
+    static DBSObject findChildByStoredName(
+        @NotNull DBSObjectContainer container,
+        @NotNull DBRProgressMonitor monitor,
+        @NotNull String storedName,
+        boolean storedNameIsRaw
+    ) throws DBException {
+        DBPDataSource dataSource = container.getDataSource();
+        String unquotedName = dataSource == null
+            ? storedName
+            : dataSource.getSQLDialect().getUnquotedIdentifier(storedName, true);
+        if (!storedNameIsRaw) {
+            return unquotedName.equals(storedName)
+                ? container.getChild(monitor, storedName)
+                : container.getChild(monitor, unquotedName);
+        }
+        DBSObject child = container.getChild(monitor, storedName);
+        if (child instanceof DBSDataManipulator || dataSource == null || unquotedName.equals(storedName)) {
+            return child;
+        }
+        DBSObject unquotedChild = container.getChild(monitor, unquotedName);
+        if (unquotedChild instanceof DBSDataManipulator || child == null) {
+            return unquotedChild;
+        }
+        return child;
     }
 
     /**
@@ -153,11 +210,35 @@ public class DatabaseTransferUtils {
         @NotNull DBCExecutionContext executionContext,
         @NotNull DBSObjectContainer schema,
         @NotNull DatabaseMappingContainer containerMapping,
-        @Nullable Map<DBPPropertyDescriptor, Object> changedProperties) throws DBException
-    {
+        @Nullable Map<DBPPropertyDescriptor, Object> changedProperties) throws DBException {
+        return generateTargetTableDDL(monitor, executionContext, schema, containerMapping, changedProperties, null);
+    }
+
+    /**
+     * Method generates array of actions for table creation and optional key migration.
+     *
+     * @param monitor progress monitor
+     * @param executionContext execution context for DDL generation
+     * @param schema table container
+     * @param containerMapping mapping container can not be null
+     * @param changedProperties list of properties what feature table must have
+     * @param consumerSettings transfer settings; when set, PK/FK migration flags are respected
+     * @return array of persist actions table creation
+     * @throws DBException on any DB error
+     */
+    @NotNull
+    public static DBEPersistAction[] generateTargetTableDDL(
+        @NotNull DBRProgressMonitor monitor,
+        @NotNull DBCExecutionContext executionContext,
+        @NotNull DBSObjectContainer schema,
+        @NotNull DatabaseMappingContainer containerMapping,
+        @Nullable Map<DBPPropertyDescriptor, Object> changedProperties,
+        @Nullable DatabaseConsumerSettings consumerSettings
+    ) throws DBException {
         if (containerMapping.getMappingType() == DatabaseMappingType.skip) {
             return new DBEPersistAction[0];
         }
+        boolean hasExtraTargetStructure = consumerSettings != null && consumerSettings.hasExtraTargetStructure();
         // Check whether we have any changes in mappings
         if (containerMapping.getMappingType() == DatabaseMappingType.existing) {
             boolean hasChanges = false;
@@ -168,7 +249,7 @@ public class DatabaseTransferUtils {
                     break;
                 }
             }
-            if (!hasChanges) {
+            if (!hasChanges && !hasExtraTargetStructure) {
                 return new DBEPersistAction[0];
             }
         }
@@ -177,13 +258,16 @@ public class DatabaseTransferUtils {
             try {
                 final List<DBEPersistAction> actions = new ArrayList<>();
                 generateStructTableDDL(monitor, executionContext, schema, containerMapping, actions, changedProperties);
+                if (hasExtraTargetStructure) {
+                    Collections.addAll(actions, consumerSettings.generateExtraTargetTableDDL(
+                        monitor, executionContext, schema, containerMapping));
+                }
                 return actions.toArray(DBEPersistAction[]::new);
             } catch (DBException e) {
-                DBWorkbench.getPlatformUI().showError("Can't create or update target table", null, e);
+                DBWorkbench.getPlatformUI().showError(DTMessages.database_transfer_target_table_error_title, null, e);
                 if (!DBWorkbench.getPlatformUI().confirmAction(
-                    "Generate DDL automatically",
-                    "Do you want to create or update target object with auto-generated SQL script?"))
-                {
+                    DTMessages.database_transfer_generate_ddl_title,
+                    DTMessages.database_transfer_generate_ddl_message)) {
                     throw new DBException("Target table create or update was canceled");
                 }
             }
@@ -193,21 +277,36 @@ public class DatabaseTransferUtils {
         // Try plain SQL mode
 
         DBPDataSource dataSource = executionContext.getDataSource();
-        StringBuilder sql = new StringBuilder(500);
 
         String tableName;
+        boolean tableNameIsRaw;
         if (containerMapping.getMappingType() == DatabaseMappingType.create) {
             tableName = getTransformedName(dataSource, containerMapping.getTargetName(), false);
+            tableNameIsRaw = false;
+        } else if (containerMapping.getMappingType() == DatabaseMappingType.recreate) {
+            if (containerMapping.getTarget() != null) {
+                // Recreated table must keep the name it already has in the target database
+                tableName = containerMapping.getTargetName();
+                tableNameIsRaw = true;
+            } else {
+                // Recreate without a resolved target keeps the stored name provenance
+                boolean preserveCase = containerMapping.isTargetNameRaw();
+                tableName = getTransformedName(dataSource, containerMapping.getTargetName(), preserveCase);
+                // getTransformedName returns a SQL-encoded name, not a raw one
+                tableNameIsRaw = false;
+            }
         } else {
             tableName = DBObjectNameCaseTransformer.transformName(dataSource, containerMapping.getTargetName());
+            tableNameIsRaw = containerMapping.getTarget() != null;
         }
-        containerMapping.setTargetName(tableName);
+        containerMapping.setTargetName(tableName, tableNameIsRaw);
 
         if (CommonUtils.isEmpty(tableName)) {
             return new DBEPersistAction[0];
         }
 
         List<DBEPersistAction> actions = new ArrayList<>();
+        StringBuilder sql = new StringBuilder(500);
 
         if (containerMapping.getMappingType() == DatabaseMappingType.recreate && containerMapping.getTarget() != null) {
             sql.append("DROP TABLE ");
@@ -224,12 +323,14 @@ public class DatabaseTransferUtils {
                 if (attr.getMappingType() != DatabaseMappingType.create) {
                     continue;
                 }
-                if (!mappedAttrs.isEmpty()) sql.append(",\n");
+                if (!mappedAttrs.isEmpty()) {
+                    sql.append(",\n");
+                }
                 sql.append("\t");
-                appendAttributeClause(dataSource, sql, attr);
+                appendAttributeClause(monitor, dataSource, sql, attr);
                 mappedAttrs.put(attr.getSource(), attr);
             }
-            if (containerMapping.getSource() instanceof DBSEntity) {
+            if (!hasExtraTargetStructure && containerMapping.getSource() instanceof DBSEntity) {
                 // Make primary key
                 Collection<? extends DBSEntityAttribute> identifier = DBUtils.getBestTableIdentifier(monitor, (DBSEntity) containerMapping.getSource());
                 if (!CommonUtils.isEmpty(identifier)) {
@@ -258,9 +359,13 @@ public class DatabaseTransferUtils {
         } else {
             for (DatabaseMappingAttribute attr : containerMapping.getAttributeMappings(monitor)) {
                 if (attr.getMappingType() == DatabaseMappingType.create) {
-                    actions.add(generateTargetAttributeDDL(dataSource, attr));
+                    actions.add(generateTargetAttributeDDL(monitor, dataSource, attr));
                 }
             }
+        }
+        if (hasExtraTargetStructure) {
+            Collections.addAll(actions, consumerSettings.generateExtraTargetTableDDL(
+                monitor, executionContext, schema, containerMapping));
         }
         return actions.toArray(new DBEPersistAction[0]);
     }
@@ -306,7 +411,41 @@ public class DatabaseTransferUtils {
         return targetName;
     }
 
-    private static void getTableFullName(@Nullable DBSObjectContainer schema, @NotNull DBPDataSource dataSource, @NotNull StringBuilder sql, @NotNull String tableName) {
+    /**
+     * Transforms a target table name according to the mapping type.
+     * Names derived from quoted source names keep their original case and are quoted if needed.
+     * Existing and recreated tables already have a real name in the target database, so such names are kept as is.
+     *
+     * @param dataSource for preferences and dialect info
+     * @param targetName name for transformation
+     * @param mappingType target mapping type
+     * @param skipCaseChanging true if we do not want to change the name case of the original name
+     * @return transformed target name
+     */
+    @NotNull
+    public static String getTransformedTargetName(
+        @NotNull DBPDataSource dataSource,
+        @NotNull String targetName,
+        @NotNull DatabaseMappingType mappingType,
+        boolean skipCaseChanging
+    ) {
+        if (mappingType == DatabaseMappingType.create) {
+            return getTransformedName(dataSource, targetName, skipCaseChanging);
+        }
+        if (skipCaseChanging) {
+            return mappingType == DatabaseMappingType.unspecified
+                ? getTransformedName(dataSource, targetName, true)
+                : targetName;
+        }
+        return DBObjectNameCaseTransformer.transformName(dataSource, targetName);
+    }
+
+    private static void getTableFullName(
+        @Nullable DBSObjectContainer schema,
+        @NotNull DBPDataSource dataSource,
+        @NotNull StringBuilder sql,
+        @NotNull String tableName
+    ) {
         if (schema instanceof DBSSchema || schema instanceof DBSCatalog) {
             sql.append(DBUtils.getFullyQualifiedName(dataSource, schema.getName(), tableName));
         } else {
@@ -315,8 +454,10 @@ public class DatabaseTransferUtils {
     }
 
     @NotNull
-    private static SQLObjectEditor<DBSEntity, ?> getTableManager(DBERegistry editorsRegistry, Class<? extends DBSObject> tableClass)
-        throws DBException {
+    private static SQLObjectEditor<DBSEntity, ?> getTableManager(
+        @NotNull DBERegistry editorsRegistry,
+        @NotNull Class<? extends DBSObject> tableClass
+    ) throws DBException {
         SQLObjectEditor<DBSEntity, ?> tableManager = editorsRegistry.getObjectManager(tableClass, SQLObjectEditor.class);
         if (tableManager == null) {
             throw new DBException("Table manager not found for '" + tableClass.getName() + "'");
@@ -325,7 +466,8 @@ public class DatabaseTransferUtils {
     }
 
     @NotNull
-    private static Class<? extends DBSObject> getTableClass(DBRProgressMonitor monitor, DBSObjectContainer schema) throws DBException {
+    private static Class<? extends DBSObject> getTableClass(@Nullable DBRProgressMonitor monitor, @NotNull DBSObjectContainer schema)
+            throws DBException {
         Class<? extends DBSObject> tableClass = schema.getPrimaryChildType(monitor);
         if (!DBSEntity.class.isAssignableFrom(tableClass)) {
             throw new DBException("Wrong table container child type: " + tableClass.getName());
@@ -363,15 +505,17 @@ public class DatabaseTransferUtils {
                 throw new DBException("Table create is not supported by driver " + schema.getDataSource().getContainer().getDriver().getName());
             }
             Class<? extends DBSEntityAttribute> attrClass;
-            SQLObjectEditor<DBSEntityAttribute,?> attributeManager;
+            SQLObjectEditor<DBSEntityAttribute, ?> attributeManager;
+            Class<?>[] childTypes;
             if (executionContext.getDataSource().getInfo().isDynamicMetadata()) {
                 attrClass = null;
                 attributeManager = null;
             } else {
-                if (!(tableManager instanceof DBEStructEditor)) {
-                    throw new DBException("Table create not supported by " + executionContext.getDataSource().getContainer().getDriver().getName());
+                if (!(tableManager instanceof DBEStructEditor<?> dbeStructEditor)) {
+                    throw new DBException(
+                        "Table create not supported by " + executionContext.getDataSource().getContainer().getDriver().getName());
                 }
-                Class<?>[] childTypes = ((DBEStructEditor<?>) tableManager).getChildTypes();
+                childTypes = dbeStructEditor.getChildTypes();
                 attrClass = BeanUtils.findAssignableType(childTypes, DBSEntityAttribute.class);
                 if (attrClass == null) {
                     throw new DBException("Column manager not found for '" + tableClass.getName() + "'");
@@ -381,20 +525,30 @@ public class DatabaseTransferUtils {
 
             Map<String, Object> options = new HashMap<>();
             options.put(SQLObjectEditor.OPTION_SKIP_CONFIGURATION, true);
+            options.put(DBPScriptObject.OPTION_INCLUDE_COMMENTS, true);
 
             DBECommandContext commandContext = new TargetCommandContext(executionContext);
 
             String tableFinalName;
+            boolean tableNameIsRaw;
 
             DBSEntity table;
             DBECommand createCommand = null;
-            if (containerMapping.getMappingType() == DatabaseMappingType.create ||
-                (containerMapping.getMappingType() == DatabaseMappingType.recreate
-                    && containerMapping.getTarget() == null))
-            {
+            if (containerMapping.getMappingType() == DatabaseMappingType.create || (
+                containerMapping.getMappingType() == DatabaseMappingType.recreate && containerMapping.getTarget() == null)) {
                 table = tableManager.createNewObject(monitor, commandContext, schema, null, options);
                 applyPropertyChanges(monitor, changedProperties, commandContext, containerMapping, table);
-                tableFinalName = getTableFinalName(containerMapping.getTargetName(), tableClass, table, true);
+                transferComment(monitor, commandContext, table, getSourceDescription(containerMapping.getSource()));
+                boolean preserveCase = containerMapping.getMappingType() == DatabaseMappingType.recreate
+                    && containerMapping.isTargetNameRaw();
+                tableFinalName = getTableFinalName(
+                    containerMapping.getTargetName(),
+                    tableClass,
+                    table,
+                    true,
+                    preserveCase);
+                // getTableFinalName returns a SQL-encoded name, not a raw one
+                tableNameIsRaw = false;
                 createCommand = tableManager.makeCreateCommand(table, options);
             } else {
                 table = (DBSEntity) containerMapping.getTarget();
@@ -410,10 +564,18 @@ public class DatabaseTransferUtils {
                         null,
                         options);
                     applyPropertyChanges(monitor, changedProperties, commandContext, containerMapping, table);
-                    tableFinalName = getTableFinalName(containerMapping.getTargetName(), tableClass, table, false);
+                    transferComment(monitor, commandContext, table, getSourceDescription(containerMapping.getSource()));
+                    tableFinalName = getTableFinalName(
+                        containerMapping.getTargetName(),
+                        tableClass,
+                        table,
+                        false,
+                        true);
+                    tableNameIsRaw = true;
                     createCommand = tableManager.makeCreateCommand(table, options);
                 } else {
                     tableFinalName = table.getName();
+                    tableNameIsRaw = true;
                 }
             }
 
@@ -423,21 +585,18 @@ public class DatabaseTransferUtils {
                         continue;
                     }
                     DBSEntityAttribute newAttribute = attributeManager.createNewObject(monitor, commandContext, table, null, options);
-                    if (!(newAttribute instanceof DBPNamedObject2)) {
+                    if (!(newAttribute instanceof DBPNamedObject2 namedObject2)) {
                         throw new DBException("Table column name cannot be set for " + attrClass.getName());
                     }
-                    ((DBPNamedObject2) newAttribute).setName(
-                        getTransformedName(newAttribute.getDataSource(), attributeMapping.getTargetName(), false));
+                    namedObject2.setName(getTransformedName(newAttribute.getDataSource(), attributeMapping.getTargetName(), false));
 
                     // Set attribute properties
-                    if (newAttribute instanceof DBSTypedObjectExt2) {
-                        DBSTypedObjectExt2 typedAttr = (DBSTypedObjectExt2) newAttribute;
-
+                    if (newAttribute instanceof DBSTypedObjectExt2 typedAttr) {
                         boolean typeModifiersSet = false;
-                        if (typedAttr instanceof DBSTypedObjectExt3) {
+                        if (typedAttr instanceof DBSTypedObjectExt3 typedObjectExt3) {
                             String fullTargetTypeName = attributeMapping.getTargetType(executionContext.getDataSource(), true);
                             typeModifiersSet = fullTargetTypeName.contains("(");
-                            ((DBSTypedObjectExt3) typedAttr).setFullTypeName(fullTargetTypeName);
+                            typedObjectExt3.setFullTypeName(fullTargetTypeName);
                         } else {
                             String targetAttrType = attributeMapping.getTargetType(executionContext.getDataSource(), false);
                             typedAttr.setTypeName(targetAttrType);
@@ -454,14 +613,24 @@ public class DatabaseTransferUtils {
                         }
                     }
 
+                    if (newAttribute instanceof DBSAttributeCollation collationAttr) {
+                        collationAttr.setCollationName(attributeMapping.getTargetCollation(monitor));
+                    }
+
+                    transferComment(monitor, commandContext, newAttribute, getSourceDescription(attributeMapping.getSource()));
+                    var attrCache = attributeManager.getObjectsCache(newAttribute);
+                    if (attrCache != null) {
+                        attrCache.cacheObject(newAttribute);
+                    }
+
                     SQLObjectEditor.ObjectCreateCommand attrCreateCommand = attributeManager.makeCreateCommand(newAttribute, options);
-                    if (createCommand instanceof DBECommandAggregator) {
-                        ((DBECommandAggregator)createCommand).aggregateCommand(attrCreateCommand);
+                    if (createCommand instanceof DBECommandAggregator<?> aggregator) {
+                        aggregator.aggregateCommand(attrCreateCommand);
                     }
                 }
             }
 
-            containerMapping.setTargetName(tableFinalName);
+            containerMapping.setTargetName(tableFinalName, tableNameIsRaw);
 
             actions.addAll(
                 DBExecUtils.getActionsListFromCommandContext(
@@ -476,13 +645,39 @@ public class DatabaseTransferUtils {
         }
     }
 
+    @Nullable
+    private static String getSourceDescription(@Nullable Object source) {
+        return source instanceof DBPObjectWithDescription described ? described.getDescription() : null;
+    }
+
+    private static void transferComment(
+        @NotNull DBRProgressMonitor monitor,
+        @NotNull DBECommandContext commandContext,
+        @NotNull DBSObject target,
+        @Nullable String description
+    ) {
+        if (CommonUtils.isEmpty(description) || !(target instanceof DBSDescriptionEditable descEditable)) {
+            return;
+        }
+        PropertySourceEditable propertySource = new PropertySourceEditable(commandContext, target, target);
+        propertySource.collectProperties();
+        DBPPropertyDescriptor descProperty = propertySource.getProperty(DBConstants.PROP_ID_DESCRIPTION);
+        if (descProperty instanceof ObjectPropertyDescriptor objectProperty) {
+            if (objectProperty.isEditPossible(target)) {
+                propertySource.setPropertyValue(monitor, target, objectProperty, description);
+            }
+        } else {
+            descEditable.setDescription(description);
+        }
+    }
+
     public static void applyPropertyChanges(
         @Nullable DBRProgressMonitor monitor,
         @Nullable Map<DBPPropertyDescriptor, Object> changedProperties,
         @Nullable DBECommandContext commandContext,
         @Nullable DatabaseMappingContainer containerMapping,
-        @NotNull DBSEntity table)
-    {
+        @NotNull DBSEntity table
+    ) {
         PropertySourceEditable propertySource = new PropertySourceEditable(commandContext, table, table);
         if (CommonUtils.isEmpty(changedProperties) && containerMapping != null
             && !CommonUtils.isEmpty(containerMapping.getRawChangedPropertiesMap())) {
@@ -506,11 +701,13 @@ public class DatabaseTransferUtils {
         }
     }
 
-    private static String getTableFinalName(
-        String targetName,
+    @NotNull
+    static String getTableFinalName(
+        @NotNull String targetName,
         @NotNull Class<? extends DBSObject> tableClass,
-        DBSEntity table,
-        boolean extraTransform
+        @Nullable DBSEntity table,
+        boolean newTable,
+        boolean preserveCase
     ) throws DBException {
         if (table == null) {
             throw new DBException("Internal error - target table not set");
@@ -519,13 +716,14 @@ public class DatabaseTransferUtils {
             return targetName;
         }
         String tableFinalName;
-        if (extraTransform) {
-            tableFinalName = getTransformedName(table.getDataSource(), targetName, false);
+        if (newTable) {
+            tableFinalName = getTransformedName(table.getDataSource(), targetName, preserveCase);
         } else {
-            tableFinalName = DBObjectNameCaseTransformer.transformName(table.getDataSource(), targetName);
+            // Recreated table must keep the name it already has in the target database
+            tableFinalName = targetName;
         }
-        if (table instanceof DBPNamedObject2) {
-            ((DBPNamedObject2) table).setName(tableFinalName);
+        if (table instanceof DBPNamedObject2 namedObject2 && tableFinalName != null) {
+            namedObject2.setName(tableFinalName);
         } else {
             throw new DBException("Table name cannot be set for " + tableClass.getName());
         }
@@ -533,23 +731,38 @@ public class DatabaseTransferUtils {
     }
 
     @NotNull
-    static DBEPersistAction generateTargetAttributeDDL(DBPDataSource dataSource, DatabaseMappingAttribute attribute) {
+    static DBEPersistAction generateTargetAttributeDDL(
+        @NotNull DBRProgressMonitor monitor,
+        @NotNull DBPDataSource dataSource,
+        @NotNull DatabaseMappingAttribute attribute
+    ) {
         StringBuilder sql = new StringBuilder(500);
         sql.append("ALTER TABLE ").append(DBUtils.getObjectFullName(attribute.getParent().getTarget(), DBPEvaluationContext.DDL))
             .append(" ADD ");
-        appendAttributeClause(dataSource, sql, attribute);
+        appendAttributeClause(monitor, dataSource, sql, attribute);
         return new SQLDatabasePersistAction(sql.toString());
     }
 
-    private static void appendAttributeClause(DBPDataSource dataSource, StringBuilder sql, DatabaseMappingAttribute attr) {
+    private static void appendAttributeClause(
+        @NotNull DBRProgressMonitor monitor,
+        @NotNull DBPDataSource dataSource,
+        @NotNull StringBuilder sql,
+        @NotNull DatabaseMappingAttribute attr
+    ) {
         String attrName = getTransformedName(dataSource, attr.getTargetName(), false);
         sql.append(DBUtils.getQuotedIdentifier(dataSource, attrName)).append(" ").append(attr.getTargetType(dataSource, true));
+        String collation = attr.getTargetCollation(monitor);
+        if (!CommonUtils.isEmpty(collation)) {
+            sql.append(" COLLATE ").append(collation);
+        }
         if (SQLUtils.getDialectFromDataSource(dataSource).supportsNullability()) {
-            if (attr.getSource().isRequired()) sql.append(" NOT NULL");
+            if (attr.getSource() != null && attr.getSource().isRequired()) {
+                sql.append(" NOT NULL");
+            }
         }
     }
 
-    public static void executeDDL(DBCSession session, DBEPersistAction[] actions) throws DBException {
+    public static void executeDDL(@NotNull DBCSession session, @NotNull DBEPersistAction[] actions) throws DBException {
         if (actions.length == 0) {
             return;
         }
@@ -563,7 +776,14 @@ public class DatabaseTransferUtils {
         }
     }
 
-    static void createTargetDynamicTable(@NotNull DBRProgressMonitor monitor, @NotNull DBCExecutionContext executionContext, @NotNull DBSObjectContainer schema, @NotNull DatabaseMappingContainer containerMapping, boolean recreate) throws DBException {
+    @Nullable
+    static DBSDataManipulator createTargetDynamicTable(
+        @NotNull DBRProgressMonitor monitor,
+        @NotNull DBCExecutionContext executionContext,
+        @NotNull DBSObjectContainer schema,
+        @NotNull DatabaseMappingContainer containerMapping,
+        boolean recreate
+    ) throws DBException {
         ensureHasEditMetadataPermission(executionContext.getDataSource().getContainer());
         final DBERegistry editorsRegistry = DBWorkbench.getPlatform().getEditorsRegistry();
 
@@ -586,6 +806,13 @@ public class DatabaseTransferUtils {
             throw new DBException("Can not set name for target entity '" + targetEntity.getClass().getName() + "'");
         }
         commandContext.saveChanges(monitor, options);
+        if (targetEntity instanceof DBSDataManipulator dataManipulator) {
+            if (targetEntity instanceof DBSDocumentContainer && tableManager.getObjectsCache(targetEntity) == null) {
+                return dataManipulator;
+            }
+            return null;
+        }
+        throw new DBException("Target entity doesn't support data manipulation: '" + targetEntity.getClass().getName() + "'");
     }
 
     @NotNull
@@ -641,8 +868,8 @@ public class DatabaseTransferUtils {
         }
     }
 
-    static class TargetCommandContext extends AbstractCommandContext {
-        TargetCommandContext(DBCExecutionContext executionContext) {
+    public static class TargetCommandContext extends AbstractCommandContext implements DBETransientObjectContext {
+        public TargetCommandContext(DBCExecutionContext executionContext) {
             super(executionContext, true);
         }
     }

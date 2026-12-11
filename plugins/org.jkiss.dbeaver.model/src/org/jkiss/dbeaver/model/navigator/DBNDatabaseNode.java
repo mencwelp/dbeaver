@@ -17,6 +17,7 @@
 package org.jkiss.dbeaver.model.navigator;
 
 import org.eclipse.core.runtime.Status;
+import org.eclipse.osgi.util.NLS;
 import org.jkiss.code.NotNull;
 import org.jkiss.code.Nullable;
 import org.jkiss.dbeaver.DBException;
@@ -48,6 +49,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Type;
 import java.util.*;
+import java.util.function.Function;
 
 /**
  * DBNDatabaseNode
@@ -272,7 +274,7 @@ public abstract class DBNDatabaseNode extends DBNNode implements DBNLazyNode, DB
             metaChildren = getFolderMeta(object.getClass());
         }
         if (metaChildren != null) {
-            final DBNDatabaseItem newChild = new DBNDatabaseItem(this, metaChildren, object, false);
+            final DBNDatabaseItem newChild = new DBNDatabaseItem(this, metaChildren, object);
             synchronized (this) {
                 childNodes = ArrayUtils.add(DBNDatabaseNode.class, childNodes, newChild);
             }
@@ -381,7 +383,7 @@ public abstract class DBNDatabaseNode extends DBNNode implements DBNLazyNode, DB
     }
 
     private void refreshNodeContent(final DBRProgressMonitor monitor, DBSObject newObject, Object source, boolean reflect)
-        throws DBException {
+    throws DBException {
         if (isDisposed()) {
             return;
         }
@@ -414,11 +416,11 @@ public abstract class DBNDatabaseNode extends DBNNode implements DBNLazyNode, DB
     }
 
     private void loadChildren(
-        DBRProgressMonitor monitor,
-        final DBXTreeNode meta,
-        final DBNDatabaseNode[] oldList,
-        final List<DBNDatabaseNode> toList,
-        Object source,
+        @NotNull DBRProgressMonitor monitor,
+        @NotNull DBXTreeNode meta,
+        @Nullable DBNDatabaseNode[] oldList,
+        @NotNull List<DBNDatabaseNode> toList,
+        @NotNull Object source,
         boolean reflect
     ) throws DBException {
         if (monitor.isCanceled()) {
@@ -496,38 +498,13 @@ public abstract class DBNDatabaseNode extends DBNNode implements DBNLazyNode, DB
                             }
                         }
                     }
-
-                    if (oldList == null) {
-                        // Load new folders only if there are no old ones
-                        toList.add(
-                            new DBNDatabaseFolder(this, (DBXTreeFolder) child));
-                    } else {
-                        for (DBNDatabaseNode oldFolder : oldList) {
-                            if (oldFolder.getMeta() == child) {
-                                oldFolder.reloadChildren(monitor, source, reflect);
-                                toList.add(oldFolder);
-                                break;
-                            }
-                        }
-                    }
+                    addNewOrRefreshOldNode(monitor, oldList, toList, source, reflect, treeFolder, n -> new DBNDatabaseFolder(this, n));
                 }
             } else if (child instanceof DBXTreeObject treeObject) {
                 if (hideFolders) {
                     continue;
                 }
-                if (oldList == null) {
-                    // Load new objects only if there are no old ones
-                    toList.add(
-                        new DBNDatabaseObject(this, treeObject));
-                } else {
-                    for (DBNDatabaseNode oldObject : oldList) {
-                        if (oldObject.getMeta().equals(child)) {
-                            oldObject.reloadChildren(monitor, source, reflect);
-                            toList.add(oldObject);
-                            break;
-                        }
-                    }
-                }
+                addNewOrRefreshOldNode(monitor, oldList, toList, source, reflect, treeObject, n -> new DBNDatabaseObject(this, n));
             } else {
                 log.warn("Unsupported meta node type: " + child); //$NON-NLS-1$
             }
@@ -536,6 +513,30 @@ public abstract class DBNDatabaseNode extends DBNNode implements DBNLazyNode, DB
         if (reflect && filtered) {
             getModel().fireNodeUpdate(this, this, DBNEvent.NodeChange.REFRESH);
         }
+    }
+
+    private <T extends DBXTreeNode> void addNewOrRefreshOldNode(
+        @NotNull DBRProgressMonitor monitor,
+        @Nullable DBNDatabaseNode[] oldList,
+        @NotNull List<DBNDatabaseNode> toList,
+        @NotNull Object source,
+        boolean reflect,
+        @NotNull T child,
+        @NotNull Function<? super T, DBNDatabaseNode> factory
+    ) throws DBException {
+        if (oldList != null) {
+            // Try to find old object with the same meta
+            for (DBNDatabaseNode oldObject : oldList) {
+                if (oldObject.getMeta().equals(child)) {
+                    oldObject.reloadChildren(monitor, source, reflect);
+                    toList.add(oldObject);
+                    return;
+                }
+            }
+        }
+
+        // Load new object
+        toList.add(factory.apply(child));
     }
 
     public boolean isDynamicStructObject() {
@@ -610,12 +611,12 @@ public abstract class DBNDatabaseNode extends DBNNode implements DBNLazyNode, DB
         return
             (DBSObjectContainer.class.isAssignableFrom(nodeChildClass) &&
                 !DBSPackage.class.isAssignableFrom(nodeChildClass)) ||
-            (DBSEntity.class.isAssignableFrom(nodeChildClass) &&
-                !DBSDataType.class.isAssignableFrom(nodeChildClass) &&
-                !DBSSequence.class.isAssignableFrom(nodeChildClass) &&
-                !DBSPackage.class.isAssignableFrom(nodeChildClass)) ||
-            DBSEntityAttribute.class.isAssignableFrom(nodeChildClass) ||
-            DBSInstance.class.isAssignableFrom(nodeChildClass);
+                (DBSEntity.class.isAssignableFrom(nodeChildClass) &&
+                    !DBSDataType.class.isAssignableFrom(nodeChildClass) &&
+                    !DBSSequence.class.isAssignableFrom(nodeChildClass) &&
+                    !DBSPackage.class.isAssignableFrom(nodeChildClass)) ||
+                DBSEntityAttribute.class.isAssignableFrom(nodeChildClass) ||
+                DBSInstance.class.isAssignableFrom(nodeChildClass);
     }
 
     /**
@@ -639,7 +640,7 @@ public abstract class DBNDatabaseNode extends DBNNode implements DBNLazyNode, DB
         boolean hideFolders,
         boolean mergeEntities,
         boolean reflect)
-        throws DBException {
+    throws DBException {
         if (this.isDisposed())
         {
             // Property reading can take really long time so this node can be disposed at this moment -
@@ -752,7 +753,7 @@ public abstract class DBNDatabaseNode extends DBNNode implements DBNLazyNode, DB
             }
             if (!added) {
                 // Simply add new item
-                DBNDatabaseItem treeItem = new DBNDatabaseItem(this, meta, object, true);
+                DBNDatabaseItem treeItem = new DBNDatabaseItem(this, meta, object);
                 toList.add(treeItem);
             }
         }
@@ -873,51 +874,19 @@ public abstract class DBNDatabaseNode extends DBNNode implements DBNLazyNode, DB
     @NotNull
     @Override
     public String getNodeId() {
+        DBSObject object = getObject();
+        if (object instanceof DBPUniqueObject uniqueObject) {
+            return uniqueObject.getUniqueName();
+        }
         String nodeId = super.getNodeId();
-        if (getObject() instanceof DBPObjectWithLongId longObject) {
+        if (object instanceof DBPObjectWithLongId longObject) {
             nodeId += "_" + longObject.getObjectId();
         }
         return nodeId;
     }
 
-    @NotNull
-    @Deprecated
-    @Override
-    public String getNodeItemPath() {
-        StringBuilder pathName = new StringBuilder(100);
-
-        for (DBNNode node = this; node instanceof DBNDatabaseNode; node = node.getParentNode()) {
-            if (node instanceof DBNDataSource) {
-                if (!pathName.isEmpty()) {
-                    pathName.insert(0, '/');
-                }
-                pathName.insert(0, node.getNodeItemPath());
-            } else if (node instanceof DBNDatabaseFolder dbFolder) {
-                if (!pathName.isEmpty()) {
-                    pathName.insert(0, '/');
-                }
-                DBXTreeFolder folderMeta = dbFolder.getMeta();
-                String type = folderMeta.getIdOrType();
-                if (CommonUtils.isEmpty(type)) {
-                    type = node.getName();
-                }
-                pathName.insert(0, type);
-            }
-            if (!(node instanceof DBNDatabaseItem) && !(node instanceof DBNDatabaseObject)) {
-                // skip folders
-                continue;
-            }
-
-            if (!pathName.isEmpty()) {
-                pathName.insert(0, '/');
-            }
-            pathName.insert(0, DBNUtils.encodeNodePath(node.getNodeDisplayName()));
-        }
-        return pathName.toString();
-    }
-
     private void reloadChildren(DBRProgressMonitor monitor, Object source, boolean reflect)
-        throws DBException {
+    throws DBException {
         DBNDatabaseNode[] oldChildren;
         synchronized (this) {
             if (childNodes == null) {
@@ -1066,7 +1035,7 @@ public abstract class DBNDatabaseNode extends DBNNode implements DBNLazyNode, DB
                 return getter.invoke(object);
             } else if (paramTypes.length == 1 && paramTypes[0] == DBRProgressMonitor.class) {
                 // Read with progress monitor
-                monitor.subTask(ModelMessages.model_navigator_load_.trim() + " " + propertyName);
+                monitor.subTask(NLS.bind(ModelMessages.model_navigator_load_property, propertyName));
                 return getter.invoke(object, monitor);
             } else {
                 log.warn("Can't read property '" + propertyName + "' - bad method signature: " + getter);
